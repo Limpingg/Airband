@@ -5,10 +5,16 @@ import Foundation
 /// Updates Airband from the git checkout it was built from.
 ///
 /// `build-app.sh` writes that folder into Info.plist as `AirbandSourcePath`. A check runs
-/// `git fetch` there and counts commits the local branch is missing. Installing writes a small
-/// `.command` script and opens it in Terminal, so you see every step: `git pull --ff-only`,
-/// then `scripts/install.sh`, which rebuilds, replaces /Applications/Airband.app and relaunches it.
-/// The app itself never downloads or runs code it didn't build from that folder.
+/// `git fetch` there and counts commits the local branch is missing.
+///
+/// With "Install Updates Automatically" on, everything happens in the background with no windows:
+/// 1. `git pull --ff-only` and `scripts/build-app.sh` run while Airband keeps working.
+///    If either fails, nothing is replaced.
+/// 2. Airband waits until a restart won't interrupt you (see `isSafeToRestart`).
+/// 3. A detached helper waits for Airband to quit, swaps the new build into place and relaunches it.
+///
+/// Output goes to ~/Library/Logs/Airband/update.log. The app never downloads or runs code
+/// it didn't build from that folder.
 @MainActor
 final class SourceUpdater: ObservableObject {
     enum Status: Equatable {
@@ -18,6 +24,9 @@ final class SourceUpdater: ObservableObject {
         case checking
         case upToDate
         case available(commits: Int)
+        case building
+        /// Built and waiting for a moment when restarting won't interrupt you.
+        case readyToRestart
         case failed(String)
     }
 
@@ -31,35 +40,61 @@ final class SourceUpdater: ObservableObject {
         }
     }
 
+    @Published var installsAutomatically: Bool {
+        didSet {
+            defaults.set(installsAutomatically, forKey: Keys.installsAutomatically)
+            if installsAutomatically, case .available = status { installUpdate() }
+        }
+    }
+
+    /// Set by the app delegate. Returning false postpones the restart, never the build.
+    var isSafeToRestart: () -> Bool = { true }
+
     var hasUpdate: Bool {
-        if case .available = status { return true }
-        return false
+        switch status {
+        case .available, .readyToRestart: return true
+        default: return false
+        }
     }
 
     var canCheck: Bool {
         switch status {
-        case .unavailable, .checking: return false
+        case .unavailable, .checking, .building, .readyToRestart: return false
         default: return true
         }
     }
 
     private enum Keys {
         static let checksAutomatically = "Airband.updates.checksAutomatically"
+        static let installsAutomatically = "Airband.updates.installsAutomatically"
+        static let installedFromCommit = "Airband.updates.installedFromCommit"
     }
 
     private static let checkInterval: TimeInterval = 6 * 60 * 60
     private static let launchDelay: TimeInterval = 60
-    private static let gitTimeout: TimeInterval = 45
+    private static let restartPollInterval: TimeInterval = 60
+    private static let gitTimeout: TimeInterval = 60
+    private static let buildTimeout: TimeInterval = 15 * 60
 
     private let defaults: UserDefaults
     private let sourcePath: String?
     private var timer: Timer?
+    private var restartTimer: Timer?
     private var launchCheck: Task<Void, Never>?
 
+    nonisolated static var logURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Airband/update.log")
+    }
+
     init(defaults: UserDefaults = .standard, bundle: Bundle = .main) {
-        defaults.register(defaults: [Keys.checksAutomatically: true])
+        defaults.register(defaults: [
+            Keys.checksAutomatically: true,
+            Keys.installsAutomatically: true,
+        ])
         self.defaults = defaults
         self.checksAutomatically = defaults.bool(forKey: Keys.checksAutomatically)
+        self.installsAutomatically = defaults.bool(forKey: Keys.installsAutomatically)
 
         let path = bundle.object(forInfoDictionaryKey: "AirbandSourcePath") as? String
         self.sourcePath = path
@@ -72,6 +107,13 @@ final class SourceUpdater: ObservableObject {
             status = .unavailable("Source folder moved or deleted")
             EventLog.shared.log("Updates: no git checkout at \(path)")
             return
+        }
+
+        if let previous = defaults.string(forKey: Keys.installedFromCommit) {
+            defaults.removeObject(forKey: Keys.installedFromCommit)
+            let now = Self.git(["rev-parse", "--short", "HEAD"], in: path, timeout: 5).output
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            EventLog.shared.log("Updates: restarted into new build (\(previous) -> \(now))")
         }
 
         scheduleTimer()
@@ -100,6 +142,7 @@ final class SourceUpdater: ObservableObject {
                 switch result {
                 case .available(let n):
                     EventLog.shared.log("Updates: \(n) new commit\(n == 1 ? "" : "s") on GitHub")
+                    if self.installsAutomatically { self.installUpdate() }
                 case .upToDate:
                     EventLog.shared.log("Updates: up to date")
                 case .failed(let why):
@@ -111,34 +154,42 @@ final class SourceUpdater: ObservableObject {
         }
     }
 
-    /// Opens Terminal with a script that pulls and reinstalls. install.sh quits and relaunches Airband.
-    func installUpdate() {
+    /// Pulls and builds in the background, then restarts once that won't interrupt you.
+    /// Clicking the menu row passes `restartNow: true`; that click counts as permission to restart.
+    func installUpdate(restartNow: Bool = false) {
         guard let path = sourcePath else { return }
-        let script = """
-        #!/bin/bash
-        cd \(Self.shellQuote(path)) || { echo "Airband source folder not found."; read -n 1; exit 1; }
-        echo "==> Updating Airband from $(git remote get-url origin)"
-        echo
-        echo "New changes:"
-        git --no-pager log --oneline HEAD..@{u} 2>/dev/null
-        echo
-        if git pull --ff-only && ./scripts/install.sh; then
-            echo
-            echo "Airband updated. You can close this window."
-        else
-            echo
-            echo "Update failed. Nothing was replaced. Copy the text above if you need help."
-        fi
-        """
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Update Airband.command")
-        do {
-            try script.write(to: url, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-            EventLog.shared.log("Updates: opening Terminal to pull and reinstall")
-            NSWorkspace.shared.open(url)
-        } catch {
-            EventLog.shared.log("Updates: couldn't write update script (\(error.localizedDescription))")
-            status = .failed("Couldn't start the update")
+        switch status {
+        case .building:
+            return
+        case .readyToRestart:
+            if restartNow { restart() }
+            return
+        default:
+            break
+        }
+
+        status = .building
+        EventLog.shared.log("Updates: pulling and building in the background (log: ~/Library/Logs/Airband/update.log)")
+
+        Task.detached(priority: .utility) {
+            let result = Self.runBuild(sourcePath: path)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                switch result {
+                case .success(let fromCommit):
+                    EventLog.shared.log("Updates: new build ready; restarting when it won't interrupt you")
+                    self.defaults.set(fromCommit, forKey: Keys.installedFromCommit)
+                    self.status = .readyToRestart
+                    if restartNow || self.isSafeToRestart() {
+                        self.restart()
+                    } else {
+                        self.scheduleRestartPolling()
+                    }
+                case .failure(let why):
+                    EventLog.shared.log("Updates: build failed, nothing replaced (\(why)). See ~/Library/Logs/Airband/update.log")
+                    self.status = .failed("Build failed. See ~/Library/Logs/Airband/update.log")
+                }
+            }
         }
     }
 
@@ -155,22 +206,136 @@ final class SourceUpdater: ObservableObject {
         timer = t
     }
 
+    private func scheduleRestartPolling() {
+        restartTimer?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: Self.restartPollInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.status == .readyToRestart else { return }
+                if self.isSafeToRestart() { self.restart() }
+            }
+        }
+        t.tolerance = 15
+        restartTimer = t
+    }
+
+    /// Hands off to a detached helper, then quits. The helper outlives this process,
+    /// waits for it to exit, swaps the new bundle in and relaunches it.
+    private func restart() {
+        guard let path = sourcePath else { return }
+        restartTimer?.invalidate()
+        restartTimer = nil
+
+        let built = (path as NSString).appendingPathComponent("dist/Airband.app")
+        let installed = Bundle.main.bundlePath
+        let pid = ProcessInfo.processInfo.processIdentifier
+
+        let script = """
+        #!/bin/bash
+        # Written by Airband's updater. Swaps in the new build after Airband quits.
+        pid="$1"; built="$2"; installed="$3"
+        for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        if [[ "$built" != "$installed" ]]; then
+            rm -rf "${installed}.old"
+            if mv "$installed" "${installed}.old" && ditto "$built" "$installed"; then
+                rm -rf "${installed}.old"
+                echo "$(date) swapped in new build at $installed"
+            else
+                rm -rf "$installed"
+                mv "${installed}.old" "$installed"
+                echo "$(date) swap failed; restored previous build"
+            fi
+        fi
+        open "$installed"
+        """
+        let scriptURL = FileManager.default.temporaryDirectory.appendingPathComponent("airband-swap.sh")
+        do {
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            try FileManager.default.createDirectory(
+                at: Self.logURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+
+            // nohup + & detaches the helper so it keeps running after Airband exits.
+            let launcher = Process()
+            launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
+            launcher.arguments = [
+                "-c", "nohup \"$@\" >> \"$AIRBAND_UPDATE_LOG\" 2>&1 &",
+                "airband-swap", scriptURL.path, String(pid), built, installed,
+            ]
+            var env = ProcessInfo.processInfo.environment
+            env["AIRBAND_UPDATE_LOG"] = Self.logURL.path
+            launcher.environment = env
+            try launcher.run()
+            launcher.waitUntilExit()
+        } catch {
+            EventLog.shared.log("Updates: couldn't start the restart helper (\(error.localizedDescription))")
+            defaults.removeObject(forKey: Keys.installedFromCommit)
+            status = .failed("Couldn't restart. Quit and reopen Airband.")
+            return
+        }
+
+        EventLog.shared.log("Updates: restarting into the new build")
+        NSApp.terminate(nil)
+    }
+
     private nonisolated static func runCheck(sourcePath path: String) -> Status {
-        let fetch = git(["fetch", "--quiet", "origin"], in: path)
+        let fetch = git(["fetch", "--quiet", "origin"], in: path, timeout: gitTimeout)
         guard fetch.status == 0 else {
             return .failed(fetch.timedOut ? "timed out" : summarize(fetch.output, fallback: "couldn't reach GitHub"))
         }
-        let count = git(["rev-list", "--count", "HEAD..@{u}"], in: path)
+        let count = git(["rev-list", "--count", "HEAD..@{u}"], in: path, timeout: gitTimeout)
         guard count.status == 0, let n = Int(count.output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return .failed(summarize(count.output, fallback: "no upstream branch"))
         }
         return n > 0 ? .available(commits: n) : .upToDate
     }
 
-    private nonisolated static func git(_ args: [String], in path: String) -> (status: Int32, output: String, timedOut: Bool) {
+    private enum BuildResult: Sendable {
+        case success(fromCommit: String)
+        case failure(String)
+    }
+
+    private nonisolated static func runBuild(sourcePath path: String) -> BuildResult {
+        appendLog("==== \(Date()) update started in \(path)")
+        let before = git(["rev-parse", "--short", "HEAD"], in: path, timeout: 10).output
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let pull = git(["pull", "--ff-only"], in: path, timeout: gitTimeout)
+        appendLog("$ git pull --ff-only\n" + pull.output)
+        guard pull.status == 0 else {
+            return .failure(pull.timedOut ? "git pull timed out" : summarize(pull.output, fallback: "git pull failed"))
+        }
+
+        let build = run("/bin/bash", ["scripts/build-app.sh"], in: path, timeout: buildTimeout)
+        appendLog("$ scripts/build-app.sh\n" + build.output)
+        guard build.status == 0 else {
+            return .failure(build.timedOut ? "build timed out" : "build-app.sh exited \(build.status)")
+        }
+        appendLog("==== \(Date()) build OK")
+        return .success(fromCommit: before.isEmpty ? "unknown" : before)
+    }
+
+    private struct ProcessResult: Sendable {
+        let status: Int32
+        let output: String
+        let timedOut: Bool
+    }
+
+    private nonisolated static func git(_ args: [String], in path: String, timeout: TimeInterval) -> ProcessResult {
+        run("/usr/bin/git", ["-C", path] + args, in: path, timeout: timeout)
+    }
+
+    private nonisolated static func run(
+        _ executable: String,
+        _ args: [String],
+        in path: String,
+        timeout: TimeInterval
+    ) -> ProcessResult {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["-C", path] + args
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        process.currentDirectoryURL = URL(fileURLWithPath: path)
         var env = ProcessInfo.processInfo.environment
         // Apps launched from Finder get a bare PATH. gh's git credential helper lives in Homebrew.
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -179,26 +344,54 @@ final class SourceUpdater: ObservableObject {
         env["GIT_ASKPASS"] = "/usr/bin/true"
         process.environment = env
 
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
+        // Write output to a temp file, not a pipe: a long build fills a pipe's buffer and stalls.
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("airband-update-\(UUID().uuidString).txt")
+        FileManager.default.createFile(atPath: outURL.path, contents: nil)
+        guard let outHandle = try? FileHandle(forWritingTo: outURL) else {
+            return ProcessResult(status: -1, output: "couldn't create output file", timedOut: false)
+        }
+        defer {
+            try? outHandle.close()
+            try? FileManager.default.removeItem(at: outURL)
+        }
+        process.standardOutput = outHandle
+        process.standardError = outHandle
 
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
         do {
             try process.run()
         } catch {
-            return (-1, "git not found", false)
+            return ProcessResult(status: -1, output: "\(executable) not found", timedOut: false)
         }
 
         var timedOut = false
-        if done.wait(timeout: .now() + gitTimeout) == .timedOut {
+        if done.wait(timeout: .now() + timeout) == .timedOut {
             timedOut = true
             process.terminate()
-            _ = done.wait(timeout: .now() + 2)
+            _ = done.wait(timeout: .now() + 5)
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return (process.terminationStatus, String(decoding: data, as: UTF8.self), timedOut)
+        let data = (try? Data(contentsOf: outURL)) ?? Data()
+        let status = process.isRunning ? -1 : process.terminationStatus
+        return ProcessResult(status: status, output: String(decoding: data, as: UTF8.self), timedOut: timedOut)
+    }
+
+    private nonisolated static func appendLog(_ text: String) {
+        let url = logURL
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil)
+        }
+        // Keep the log from growing without bound: start over past 1 MB.
+        if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 1_000_000 {
+            try? Data().write(to: url)
+        }
+        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: Data((text.hasSuffix("\n") ? text : text + "\n").utf8))
     }
 
     private nonisolated static func summarize(_ output: String, fallback: String) -> String {
@@ -208,9 +401,5 @@ final class SourceUpdater: ObservableObject {
             .first { !$0.isEmpty }
         guard let line else { return fallback }
         return line.count > 80 ? String(line.prefix(80)) + "…" : line
-    }
-
-    private nonisolated static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

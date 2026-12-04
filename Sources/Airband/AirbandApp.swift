@@ -19,6 +19,7 @@ final class AirbandAppDelegate: NSObject, NSApplicationDelegate {
         let ctrl = AirbandController()
         controller = ctrl
         let updater = SourceUpdater()
+        updater.isSafeToRestart = { [weak ctrl] in ctrl?.isSafeToRestartForUpdate ?? true }
         self.updater = updater
         statusBarMenu = StatusBarMenuController(controller: ctrl, updater: updater)
     }

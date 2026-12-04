@@ -324,6 +324,14 @@ final class AirbandController: ObservableObject {
 
     /// Blocks until InputKeeper is stopped and btfo=0 is sent (after any queued transitions), so
     /// AirPods aren't left in Stereo HFP when the app quits. Safe to call more than once.
+    /// True when restarting Airband for an update won't cut into anything you're hearing or saying:
+    /// Airband is off, or nothing is playing and you've been away from the keyboard and mouse for 5 minutes.
+    var isSafeToRestartForUpdate: Bool {
+        guard isEnabled, activeBtfoDeviceID != 0 else { return true }
+        let playing = selectedHeadset?.isOutputRunning ?? false
+        return !playing && currentUserIdleSeconds() >= 300
+    }
+
     func shutdownForTermination() {
         EventLog.shared.log("App terminating; cleaning up Stereo HFP")
         bumpGeneration()

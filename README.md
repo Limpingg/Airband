@@ -80,6 +80,7 @@ If macOS says the app "can't be opened" the first time, open your Applications f
   * **Launch at Login:** starts Airband when you log in. Keep the app in your Applications folder for this to work.
   * **Check for Updates…:** checks this GitHub repo now. The gray line under it shows the last result.
   * **Check for Updates Automatically:** checks every 6 hours and a minute after launch. On by default.
+  * **Install Updates Automatically:** installs in the background and restarts only when nothing is playing and you're away. On by default.
   * **Diagnostics:** device details, the app version, and **Copy Event Log** / **Clear Event Log** for troubleshooting.
 * **Quit Airband:** switches your AirPods back to normal mode and quits.
 
@@ -96,7 +97,14 @@ These come from AirPods firmware or macOS, not from Airband:
 
 ## Updates
 
-When this repo has new changes, a dot appears on the menu bar icon and **Update Available: Install** shows at the top of the menu. Click it and Terminal opens, lists the new changes, pulls them, rebuilds the app on your Mac and relaunches it. Nothing installs until you click.
+Airband updates itself quietly, with no windows or popups:
+
+1. A minute after launch and every 6 hours, it checks this repo for new changes.
+2. When it finds some, it pulls them and rebuilds the app on your Mac in the background while Airband keeps running. If anything fails, nothing gets replaced.
+3. It waits for a moment when a restart won't interrupt you: Airband is off, or nothing is playing and you've been away from your keyboard and mouse for 5 minutes.
+4. It quits, swaps in the new version and reopens. Your AirPods drop back to normal mode for about 2 seconds.
+
+Every step is written to `~/Library/Logs/Airband/update.log`. To approve updates yourself, turn off **Options > Install Updates Automatically**. A dot then appears on the menu bar icon when an update is waiting, and **Update Available: Install** shows at the top of the menu.
 
 **Keep the Airband folder where it is.** The updater rebuilds from the folder you installed from. If you move or delete it, the menu shows "Source folder moved or deleted." Clone the repo again and rerun `./scripts/install.sh` to fix it.
 

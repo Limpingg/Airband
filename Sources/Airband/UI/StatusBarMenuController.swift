@@ -151,9 +151,18 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         menu.removeAllItems()
 
         // 0. Update row, only while an update is waiting
-        if case .available(let n) = updater.status {
+        let updateRowTitle: String?
+        switch updater.status {
+        case .available(let n):
+            updateRowTitle = "Update Available (\(n) change\(n == 1 ? "" : "s")): Install"
+        case .readyToRestart:
+            updateRowTitle = "Update Ready: Restart Airband"
+        default:
+            updateRowTitle = nil
+        }
+        if let updateRowTitle {
             let item = NSMenuItem(
-                title: "Update Available (\(n) change\(n == 1 ? "" : "s")): Install",
+                title: updateRowTitle,
                 action: #selector(installUpdate),
                 keyEquivalent: ""
             )
@@ -345,6 +354,18 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         autoCheck.state = updater.checksAutomatically ? .on : .off
         sub.addItem(autoCheck)
 
+        let autoInstall = NSMenuItem(
+            title: "Install Updates Automatically",
+            action: #selector(toggleAutoInstallUpdates),
+            keyEquivalent: ""
+        )
+        autoInstall.target = self
+        autoInstall.subtitle = "Restarts only when nothing is playing and you're away"
+        if case .unavailable = updater.status { autoInstall.isEnabled = false }
+        autoInstall.isEnabled = autoInstall.isEnabled && updater.checksAutomatically
+        autoInstall.state = updater.installsAutomatically ? .on : .off
+        sub.addItem(autoInstall)
+
         sub.addItem(.separator())
 
         let diagItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
@@ -530,17 +551,25 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         case .checking: return "Checking…"
         case .upToDate: return "Airband is up to date"
         case .available(let n): return "\(n) new change\(n == 1 ? "" : "s") on GitHub"
-        case .failed(let why): return "Last check failed: \(why)"
+        case .building: return "Installing update in the background…"
+        case .readyToRestart: return "Update ready, restarting when you're away"
+        case .failed(let why): return "Last update failed: \(why)"
         case .idle: return nil
         }
     }
 
     @objc private func installUpdate() {
-        updater.installUpdate()
+        // A click is permission to restart right away once the build is done.
+        updater.installUpdate(restartNow: true)
     }
 
     @objc private func checkForUpdates() {
         updater.checkForUpdates()
+    }
+
+    @objc private func toggleAutoInstallUpdates() {
+        updater.installsAutomatically.toggle()
+        rebuildMenu()
     }
 
     @objc private func toggleAutoCheckUpdates() {
