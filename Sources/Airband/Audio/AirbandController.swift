@@ -457,6 +457,18 @@ final class AirbandController: ObservableObject {
             if prewarmMic {
                 startKeeperForCurrentDevice()
             }
+        } else if prewarmMic && !engageInFlight && !isKeeperHolding && activeInputDeviceID == 0,
+                  let inputID = headset.inputDeviceID, inputID != 0 {
+            // After a reconnect the output device can show up before its mic, so engage ran with
+            // input=0 and nothing would ever start Instant Mic. Pick the mic up now that it exists.
+            EventLog.shared.log("Mic device \(inputID) appeared after engage; starting InputKeeper")
+            activeInputDeviceID = inputID
+            if headset.isInSCO {
+                startKeeperForCurrentDevice()
+            } else {
+                keeperDeferredUntilSCO = true
+                scheduleKeeperFallback(generation: opGeneration)
+            }
         }
 
         recoverFromLowStereoIfNeeded(headset)
@@ -579,6 +591,9 @@ final class AirbandController: ObservableObject {
         case .engaged(let keeperHolding, let reachedSCO):
             isKeeperHolding = keeperHolding
             keeperDeferredUntilSCO = wantedKeeper && !reachedSCO
+            if keeperDeferredUntilSCO {
+                scheduleKeeperFallback(generation: gen)
+            }
             refreshDevices()
             for delay in timing.postEngageRefreshDelays {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -641,7 +656,23 @@ final class AirbandController: ObservableObject {
         recomputeState()
     }
 
-    private func startKeeperForCurrentDevice() {
+    /// Some links never report 'tsco' after btfo=1 until something opens the mic, so a keeper
+    /// that waits for 'tsco' waits forever. btfo=1 is long settled by now, so opening the mic
+    /// lands in Stereo HFP and not legacy 16 kHz HFP.
+    private func scheduleKeeperFallback(generation gen: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.opGeneration == gen, self.keeperDeferredUntilSCO,
+                      !self.engageInFlight, self.prewarmMic, self.activeBtfoDeviceID != 0
+                else { return }
+                self.keeperDeferredUntilSCO = false
+                EventLog.shared.log("Device \(self.activeBtfoDeviceID) still not in 'tsco' 4s after btfo=1; starting InputKeeper anyway")
+                self.startKeeperForCurrentDevice(requireSCO: false)
+            }
+        }
+    }
+
+    private func startKeeperForCurrentDevice(requireSCO: Bool = true) {
         let outputID = activeBtfoDeviceID
         guard outputID != 0, let inputID = selectedHeadset?.inputDeviceID, inputID != 0 else {
             return
@@ -651,7 +682,7 @@ final class AirbandController: ObservableObject {
         switch auth {
         case .authorized:
             let gen = opGeneration
-            engine.startKeeper(outputID: outputID, inputID: inputID) { [weak self] held in
+            engine.startKeeper(outputID: outputID, inputID: inputID, requireSCO: requireSCO) { [weak self] held in
                 Self.onMain {
                     guard let self, self.opGeneration == gen else { return }
                     self.isKeeperHolding = held

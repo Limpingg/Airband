@@ -73,6 +73,9 @@ final class InputKeeper: @unchecked Sendable {
             queue: listenerQueue
         ) { [weak self] in
             guard let self else { return }
+            // CoreAudio can still deliver this callback after stopHolding removed it. Ignore it
+            // unless this device is still the one held, or a stale callback would release a newer hold.
+            guard self.currentHeldDeviceID == inputDeviceID else { return }
             if !CoreAudioBluetoothHardware.shared.isAlive(inputDeviceID) {
                 EventLog.shared.log("InputKeeper: device \(inputDeviceID) died; releasing hold")
                 self.stopHolding()

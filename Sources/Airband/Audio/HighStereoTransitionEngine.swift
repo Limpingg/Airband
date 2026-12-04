@@ -111,11 +111,17 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         }
     }
 
-    /// Start InputKeeper on an already engaged device, only once it's in 'tsco'.
-    func startKeeper(outputID: AudioDeviceID, inputID: AudioDeviceID, completion: @escaping @Sendable (Bool) -> Void) {
+    /// Start InputKeeper on an already engaged device, normally only once it's in 'tsco'.
+    /// `requireSCO: false` is the fallback for links that never reach 'tsco' on their own after btfo=1.
+    func startKeeper(
+        outputID: AudioDeviceID,
+        inputID: AudioDeviceID,
+        requireSCO: Bool = true,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
         queue.async { [self] in
             guard engagedOutputID == outputID, inputID != 0,
-                  hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.sco.rawValue
+                  !requireSCO || hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.sco.rawValue
             else {
                 completion(false)
                 return
