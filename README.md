@@ -18,7 +18,10 @@ in 48 kHz High Stereo while the mic is in use. Needs macOS 26+, Apple silicon, X
 - Internal queue and test names no longer use the original author's identifier.
 
 ## Build
-    swift test
+Works with the Xcode Command Line Tools alone. `swift test` needs the full Xcode app
+(it provides XCTest), so skip it if you only have the Command Line Tools.
+
+    swift test                            # full Xcode only
     ./scripts/build-app.sh                # normal build
     SANDBOX=1 ./scripts/build-app.sh      # sandboxed, network blocked by macOS
     open dist/Airband.app

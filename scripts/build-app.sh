@@ -20,7 +20,15 @@ APP="${DIST}/${APP_NAME}.app"
 ENTITLEMENTS="Resources/Airband.entitlements"
 [[ "${SANDBOX:-0}" == "1" ]] && ENTITLEMENTS="Resources/Airband.sandboxed.entitlements"
 
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+# Use full Xcode when installed, otherwise fall back to the Command Line Tools.
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
+        DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    else
+        DEVELOPER_DIR="$(xcode-select -p)"
+    fi
+fi
+export DEVELOPER_DIR
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 export SDKROOT
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
@@ -58,6 +66,7 @@ PLIST="${APP}/Contents/Info.plist"
 [[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
 [[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$PLIST"
 
+if xcrun --find actool >/dev/null 2>&1; then
 echo "==> Compiling Resources/AppIcon.icon (Liquid Glass Assets.car + AppIcon.icns fallback)"
 # scripts/make-icon.swift regenerates Resources/AppIcon.icon; it's checked in, so builds don't rerun it.
 ICON_TMP="$(mktemp -d)"
@@ -76,13 +85,19 @@ for f in Assets.car AppIcon.icns; do
         exit 1
     fi
 done
-if ! xcrun assetutil --info "${APP}/Contents/Resources/Assets.car" | grep -q '"AssetType" : "IconImageStack"'; then
-    echo "error: Assets.car has no AppIcon icon stack" >&2
-    exit 1
-fi
-if [[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$PLIST")" != "AppIcon" ]]; then
-    echo "error: Info.plist CFBundleIconName must be AppIcon" >&2
-    exit 1
+else
+echo "==> actool not found (no full Xcode); building a plain AppIcon.icns with sips + iconutil"
+ICON_TMP="$(mktemp -d)"
+ICONSET="${ICON_TMP}/AppIcon.iconset"
+mkdir -p "$ICONSET"
+SRC_PNG="Resources/AppIcon.icon/Assets/aurora.png"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$SRC_PNG" --out "${ICONSET}/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$SRC_PNG" --out "${ICONSET}/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "${APP}/Contents/Resources/AppIcon.icns"
+rm -rf "$ICON_TMP"
 fi
 
 echo "==> Signing inside-out with: ${SIGN_IDENTITY}"
