@@ -200,6 +200,7 @@ final class AirbandController: ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var lastKnownConnectedUIDs: Set<String> = []
+    private var hasCompletedFirstScan = false
 
     /// - Parameter integratesWithSystem: Pass `false` in tests to skip sleep/lock observers,
     ///   the idle timer and the Launch at Login query.
@@ -381,7 +382,10 @@ final class AirbandController: ObservableObject {
 
     private func applyDiscovery(_ discovered: [BluetoothHeadsetDevice]) {
         let currentUIDs = Set(discovered.map(\.outputUID))
-        let newlyConnected = currentUIDs.subtracting(lastKnownConnectedUIDs)
+        // The first scan after launch only records what's already connected. Treating it as a
+        // fresh connection would make Auto-enable on Connect override an explicit "off" on every launch.
+        let newlyConnected = hasCompletedFirstScan ? currentUIDs.subtracting(lastKnownConnectedUIDs) : []
+        hasCompletedFirstScan = true
         lastKnownConnectedUIDs = currentUIDs
 
         headsets = discovered
@@ -420,8 +424,9 @@ final class AirbandController: ObservableObject {
 
         // Another app's mic session holds 'tsco'; btfo=1 waits until it drops back to A2DP ('tacl').
         if pendingDeviceID == outputID {
-            if headset.isInA2DP {
-                EventLog.shared.log("Mic went idle (returned to A2DP); applying pending btfo=1 on \(headset.name)")
+            if headset.isInA2DP || !headset.isInputRunning {
+                // Back in A2DP, or the mic is free but the link stayed in tsco (the engine adopts or resets that).
+                EventLog.shared.log("Mic went idle (\(headset.isInA2DP ? "returned to A2DP" : "no mic in use")); applying pending btfo=1 on \(headset.name)")
                 pendingDeviceID = 0
                 engage(headset: headset)
             } else {

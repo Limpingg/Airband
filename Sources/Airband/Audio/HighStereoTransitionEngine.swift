@@ -173,7 +173,28 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
 
         // BTAudioHALPlugin ignores btfo=1 while already in tsco ("HFPStereo HFP->HFP change format, ignore").
         if profile == BluetoothAudioProfile.sco.rawValue {
-            return .waitingForA2DP
+            // Another app holds the mic: wait for its session to end and 'avcp' to return to 'tacl'.
+            if inputID != 0 && hardware.isRunningSomewhere(inputID) {
+                return .waitingForA2DP
+            }
+            // Nobody is using the mic, so this is Stereo HFP left over from before a disconnect
+            // (AirPods keep btfo=1 across a reconnect) or a crash. It never drops back to 'tacl'
+            // on its own, so waiting would hang forever.
+            if hardware.nominalSampleRate(outputID) >= 44_100 {
+                EventLog.shared.log("Device \(outputID) came back already in 48 kHz Stereo HFP with no mic in use; adopting it")
+                engagedOutputID = outputID
+                let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
+                return .engaged(keeperHolding: held, reachedSCO: true)
+            }
+            EventLog.shared.log("Device \(outputID) is in leftover low rate Stereo HFP with no mic in use; sending btfo=0 to reset it")
+            hardware.setBluetoothFormat(outputID, format: BluetoothAudioProperty.formatA2DP)
+            let backInA2DP = poll(interval: timing.a2dpPollInterval, timeout: timing.a2dpWaitTimeout) {
+                !self.isCurrent(generation)
+                    || self.hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.a2dp.rawValue
+            }
+            guard isCurrent(generation) else { return .cancelled }
+            guard backInA2DP else { return .waitingForA2DP }
+            // Back in A2DP: fall through to the normal btfo=1 path.
         }
 
         // BTUnifiedAudioDevice::SetFormat only sets mSCOFormatUpgradeStereo (48 kHz High Stereo)
