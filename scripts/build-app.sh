@@ -65,6 +65,8 @@ printf "APPL????" > "${APP}/Contents/PkgInfo"
 PLIST="${APP}/Contents/Info.plist"
 [[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
 [[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$PLIST"
+# Record where this build came from so the in-app updater can git pull and rebuild here.
+plutil -replace AirbandSourcePath -string "$(pwd)" "$PLIST"
 
 if xcrun --find actool >/dev/null 2>&1; then
 echo "==> Compiling Resources/AppIcon.icon (Liquid Glass Assets.car + AppIcon.icns fallback)"

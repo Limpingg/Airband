@@ -28,7 +28,7 @@ Newer AirPods support a better mode Apple calls **Stereo HFP**. It carries 48 kH
 
 ## Privacy and network use
 
-* **No internet connection, ever.** This version has no update checker, no analytics and no network code. You're welcome to check: `grep -rn "URLSession\|http" Sources` returns nothing.
+* **One network connection, to this repo only.** Every 6 hours Airband runs `git fetch` in the folder you built it from, to see if this GitHub repo has new changes. Nothing else goes online: no analytics, no tracking, no downloads from anywhere else. Turn it off under **Options > Check for Updates Automatically**, and Airband makes no connections unless you click **Check for Updates**.
 * **No recording.** The microphone permission exists only for the Instant Mic feature above. Turn Instant Mic off and Airband stops using the mic.
 * **Nothing saved except your settings.** Settings live in macOS preferences. The event log lives in memory and disappears when you quit.
 
@@ -78,6 +78,8 @@ If macOS says the app "can't be opened" the first time, open your Applications f
   * **Pause on Screen Lock:** switches back when you lock your screen. Off by default, so locking doesn't drop you out of a call.
   * **Show Rate in Menu Bar:** shows "48k," "24k" or "16k" next to the icon.
   * **Launch at Login:** starts Airband when you log in. Keep the app in your Applications folder for this to work.
+  * **Check for Updates…:** checks this GitHub repo now. The gray line under it shows the last result.
+  * **Check for Updates Automatically:** checks every 6 hours and a minute after launch. On by default.
   * **Diagnostics:** device details, the app version, and **Copy Event Log** / **Clear Event Log** for troubleshooting.
 * **Quit Airband:** switches your AirPods back to normal mode and quits.
 
@@ -92,9 +94,13 @@ These come from AirPods firmware or macOS, not from Airband:
 * **Switching waits for a pause.** If music is playing when you turn Airband on, pause it for a moment so it lands in 48 kHz.
 * **Some Bluetooth mice and game controllers** force macOS down to 16 kHz mono. Airband detects this and shows a warning.
 
-## Update
+## Updates
 
-From the Airband folder in Terminal:
+When this repo has new changes, a dot appears on the menu bar icon and **Update Available: Install** shows at the top of the menu. Click it and Terminal opens, lists the new changes, pulls them, rebuilds the app on your Mac and relaunches it. Nothing installs until you click.
+
+**Keep the Airband folder where it is.** The updater rebuilds from the folder you installed from. If you move or delete it, the menu shows "Source folder moved or deleted." Clone the repo again and rerun `./scripts/install.sh` to fix it.
+
+To update by hand, from the Airband folder in Terminal:
 
 ```sh
 git pull
@@ -111,7 +117,7 @@ git pull
 
 This is a fork of [Airband by kaeden.codes](https://tangled.org/kaeden.codes/airband), released under the MIT license (see [LICENSE](LICENSE)). Changes:
 
-* Removed the Sparkle auto updater and every network connection, so no one pushes new code to your Mac.
+* Replaced the original's Sparkle auto updater (binary downloads from the original author) with one that pulls source code from this repo and builds it on your Mac, only when you click install.
 * Builds and signs on your own Mac, with the Command Line Tools alone.
 * Better idle detection (counts drags, middle clicks and trackpad gestures) and a faster return after an idle pause.
 * A different app ID (`com.nicolasaustin.airband-local`), so it never gets confused with the original.
@@ -120,6 +126,6 @@ This is a fork of [Airband by kaeden.codes](https://tangled.org/kaeden.codes/air
 
 ```sh
 ./scripts/build-app.sh               # builds dist/Airband.app without installing
-SANDBOX=1 ./scripts/build-app.sh     # App Sandbox build, macOS blocks all network access
+SANDBOX=1 ./scripts/build-app.sh     # App Sandbox build, macOS blocks all network access (the updater stops working)
 swift test                           # needs the full Xcode app for XCTest
 ```

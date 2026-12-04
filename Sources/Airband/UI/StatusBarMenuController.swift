@@ -10,6 +10,7 @@ import Foundation
 @MainActor
 final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private let controller: AirbandController
+    private let updater: SourceUpdater
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private var cancellables: Set<AnyCancellable> = []
@@ -22,8 +23,9 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
     private weak var prewarmMenuItem: NSMenuItem?
     private weak var contextualMenuItem: NSMenuItem?
 
-    init(controller: AirbandController) {
+    init(controller: AirbandController, updater: SourceUpdater) {
         self.controller = controller
+        self.updater = updater
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
 
@@ -86,6 +88,13 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
             }
             .store(in: &cancellables)
 
+        updater.$status
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                // The menu rebuilds itself on open, so only the icon dot needs refreshing here.
+                self?.updateStatusBarButton()
+            }
+            .store(in: &cancellables)
     }
 
     private func updateStatusBarButton() {
@@ -105,9 +114,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         let config = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
         if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Airband")?
             .withSymbolConfiguration(config) {
-            let image = symbol
+            let showUpdateDot = updater.hasUpdate
+            let image = showUpdateDot ? MenuBarIcon.withUpdateDot(symbol) : symbol
             image.isTemplate = true
-            image.accessibilityDescription = "Airband"
+            image.accessibilityDescription = showUpdateDot ? "Airband, update available" : "Airband"
             button.image = image
             button.imagePosition = controller.showMenuBarBadge ? .imageLeading : .imageOnly
         }
@@ -139,6 +149,23 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     private func rebuildMenu() {
         menu.removeAllItems()
+
+        // 0. Update row, only while an update is waiting
+        if case .available(let n) = updater.status {
+            let item = NSMenuItem(
+                title: "Update Available (\(n) change\(n == 1 ? "" : "s")): Install",
+                action: #selector(installUpdate),
+                keyEquivalent: ""
+            )
+            item.target = self
+            if let img = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) {
+                img.isTemplate = true
+                item.image = img
+            }
+            menu.addItem(item)
+            menu.addItem(.separator())
+        }
 
         // 1. Top Header Row (Airband + status subtitle + native NSSwitch)
         let headerItem = NSMenuItem()
@@ -295,6 +322,28 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         launchAtLogin.target = self
         launchAtLogin.state = controller.launchAtLogin ? .on : .off
         sub.addItem(launchAtLogin)
+
+        sub.addItem(.separator())
+
+        let checkItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdates),
+            keyEquivalent: ""
+        )
+        checkItem.target = self
+        checkItem.isEnabled = updater.canCheck
+        checkItem.subtitle = updateCheckSubtitle
+        sub.addItem(checkItem)
+
+        let autoCheck = NSMenuItem(
+            title: "Check for Updates Automatically",
+            action: #selector(toggleAutoCheckUpdates),
+            keyEquivalent: ""
+        )
+        autoCheck.target = self
+        if case .unavailable = updater.status { autoCheck.isEnabled = false }
+        autoCheck.state = updater.checksAutomatically ? .on : .off
+        sub.addItem(autoCheck)
 
         sub.addItem(.separator())
 
@@ -471,6 +520,32 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         let short = info?["CFBundleShortVersionString"] as? String ?? "dev"
         let build = info?["CFBundleVersion"] as? String
         return build.map { "\(short) (\($0))" } ?? short
+    }
+
+    // MARK: - Updates
+
+    private var updateCheckSubtitle: String? {
+        switch updater.status {
+        case .unavailable(let why): return why
+        case .checking: return "Checking…"
+        case .upToDate: return "Airband is up to date"
+        case .available(let n): return "\(n) new change\(n == 1 ? "" : "s") on GitHub"
+        case .failed(let why): return "Last check failed: \(why)"
+        case .idle: return nil
+        }
+    }
+
+    @objc private func installUpdate() {
+        updater.installUpdate()
+    }
+
+    @objc private func checkForUpdates() {
+        updater.checkForUpdates()
+    }
+
+    @objc private func toggleAutoCheckUpdates() {
+        updater.checksAutomatically.toggle()
+        rebuildMenu()
     }
 
     // MARK: - Actions
@@ -716,5 +791,38 @@ private final class MenuDeviceRowView: NSView {
             iconBadge.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
             iconView.contentTintColor = .secondaryLabelColor
         }
+    }
+}
+
+// MARK: - Menu Bar Icon Update Dot
+
+enum MenuBarIcon {
+    /// Returns `symbol` with a small dot in the top right corner, set off from
+    /// the glyph by a transparent ring so it reads at 16pt in light and dark
+    /// menu bars. The result is a template image like the input.
+    static func withUpdateDot(_ symbol: NSImage, dotDiameter: CGFloat = 5.5, ringWidth: CGFloat = 1.5) -> NSImage {
+        let size = symbol.size
+        let image = NSImage(size: size, flipped: false) { rect in
+            symbol.draw(in: rect)
+            guard let ctx = NSGraphicsContext.current else { return true }
+
+            let dot = NSRect(
+                x: rect.maxX - dotDiameter,
+                y: rect.maxY - dotDiameter,
+                width: dotDiameter,
+                height: dotDiameter
+            )
+            ctx.saveGraphicsState()
+            ctx.compositingOperation = .destinationOut
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: dot.insetBy(dx: -ringWidth, dy: -ringWidth)).fill()
+            ctx.restoreGraphicsState()
+
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }

@@ -5,6 +5,7 @@ import AppKit
 final class AirbandAppDelegate: NSObject, NSApplicationDelegate {
     private var controller: AirbandController?
     private var statusBarMenu: StatusBarMenuController?
+    private var updater: SourceUpdater?
 
     static func main() {
         let app = NSApplication.shared
@@ -17,7 +18,9 @@ final class AirbandAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let ctrl = AirbandController()
         controller = ctrl
-        statusBarMenu = StatusBarMenuController(controller: ctrl)
+        let updater = SourceUpdater()
+        self.updater = updater
+        statusBarMenu = StatusBarMenuController(controller: ctrl, updater: updater)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
