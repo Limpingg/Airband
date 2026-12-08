@@ -3,8 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "Airband",
+    defaultLocalization: "en",
     platforms: [
-        .macOS(.v26)
+        .macOS(.v15)
     ],
     products: [
         .executable(name: "Airband", targets: ["Airband"])
@@ -13,6 +14,7 @@ let package = Package(
         .executableTarget(
             name: "Airband",
             path: "Sources/Airband",
+            resources: [.process("Resources")],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ],
@@ -21,6 +23,7 @@ let package = Package(
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ServiceManagement"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("AppKit")
             ]
         ),

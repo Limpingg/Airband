@@ -4,9 +4,15 @@ import Foundation
 
 /// Undocumented CoreAudio selectors implemented by Apple's BTAudioHALPlugin.driver.
 enum BluetoothAudioProperty {
-    /// `'shsp'` — kBluetoothAudioDevicePropertyStereoHFPSupported (UInt32: 0 or 1)
+    /// `'shsp'` — kBluetoothAudioDevicePropertyStereoHFPSupported (UInt32: 0 or 1).
+    /// The headset's capability flag (`mStereoHfpCodecIDSupported != 0`).
     static let stereoHFPSupported: AudioObjectPropertySelector = 0x7368_7370
-    /// `'shen'` — kBluetoothAudioDevicePropertyStereoHFPEnabled (UInt32: 0 or 1)
+    /// `'shal'` — kBluetoothAudioDevicePropertyStereoHFPAllowed (UInt32: 0 or 1).
+    /// 0 while a connected Bluetooth HID device (keyboard, mouse, controller) blocks Stereo HFP.
+    static let stereoHFPAllowed: AudioObjectPropertySelector = 0x7368_616C
+    /// `'shen'` — kBluetoothAudioDevicePropertyStereoHFPEnabled (UInt32: 0 or 1).
+    /// Says nothing about whether Stereo HFP can be turned on: AirPods Pro read 0 in A2DP, while
+    /// AirPods Max 2 read 1 in A2DP, so it can't be relied on either way.
     static let stereoHFPEnabled: AudioObjectPropertySelector = 0x7368_656E
     /// `'btfo'` — kBluetoothAudioDevicePropertyFormat (CFDictionary { "kBluetoothAudioDevicePropertyFormat": NSNumber(UInt32) })
     static let format: AudioObjectPropertySelector = 0x6274_666F
@@ -62,8 +68,12 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
     let inputDeviceID: AudioDeviceID?
     let name: String
     let outputUID: String
+    /// `kAudioDevicePropertyModelUID`, e.g. `"202d 4c"` (product ID, then vendor ID, in hex).
+    let modelUID: String?
     let transportType: UInt32
     let stereoHFPSupported: Bool
+    /// `'shal'`; `nil` when the property isn't published (older BTAudioHALPlugin).
+    let stereoHFPAllowed: Bool?
     let stereoHFPEnabled: Bool
     let formatSettable: Bool
     let currentProfileRaw: UInt32?
@@ -72,8 +82,80 @@ struct BluetoothHeadsetDevice: Equatable, Identifiable, Sendable {
     let isInputRunning: Bool
     let isDefaultOutput: Bool
 
+    init(
+        outputDeviceID: AudioDeviceID,
+        inputDeviceID: AudioDeviceID?,
+        name: String,
+        outputUID: String,
+        modelUID: String? = nil,
+        transportType: UInt32,
+        stereoHFPSupported: Bool,
+        stereoHFPAllowed: Bool? = nil,
+        stereoHFPEnabled: Bool,
+        formatSettable: Bool,
+        currentProfileRaw: UInt32?,
+        nominalSampleRate: Double,
+        isOutputRunning: Bool,
+        isInputRunning: Bool,
+        isDefaultOutput: Bool
+    ) {
+        self.outputDeviceID = outputDeviceID
+        self.inputDeviceID = inputDeviceID
+        self.name = name
+        self.outputUID = outputUID
+        self.modelUID = modelUID
+        self.transportType = transportType
+        self.stereoHFPSupported = stereoHFPSupported
+        self.stereoHFPAllowed = stereoHFPAllowed
+        self.stereoHFPEnabled = stereoHFPEnabled
+        self.formatSettable = formatSettable
+        self.currentProfileRaw = currentProfileRaw
+        self.nominalSampleRate = nominalSampleRate
+        self.isOutputRunning = isOutputRunning
+        self.isInputRunning = isInputRunning
+        self.isDefaultOutput = isDefaultOutput
+    }
+
+    /// The headset supports Stereo HFP, but a connected Bluetooth keyboard/mouse/controller blocks it (`shal=0`).
+    var isBlockedByHID: Bool {
+        stereoHFPSupported && stereoHFPAllowed == false
+    }
+
+    /// `shen` isn't required: AirPods Pro read 0 in A2DP, and AirPods Max 2 read 1 there.
     var canUseStereoHFP: Bool {
-        stereoHFPSupported && stereoHFPEnabled && formatSettable
+        stereoHFPSupported && formatSettable && !isBlockedByHID
+    }
+
+    /// Usable headsets first, then HID-blocked ones (usable once the keyboard/mouse disconnects),
+    /// then unsupported; within each group the default output, then by name.
+    static func discoveryOrder(_ lhs: BluetoothHeadsetDevice, _ rhs: BluetoothHeadsetDevice) -> Bool {
+        if lhs.discoveryRank != rhs.discoveryRank {
+            return lhs.discoveryRank < rhs.discoveryRank
+        }
+        if lhs.isDefaultOutput != rhs.isDefaultOutput {
+            return lhs.isDefaultOutput
+        }
+        return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+
+    private var discoveryRank: Int {
+        if canUseStereoHFP { return 0 }
+        if isBlockedByHID { return 1 }
+        return 2
+    }
+
+    /// Apple product IDs (from `modelUID`) of AirPods Max models seen reporting Stereo HFP support.
+    static let airPodsMaxProductIDs: Set<String> = [
+        "202d" // AirPods Max 2
+    ]
+
+    /// AirPods Max, by product ID, or by name when the model UID is missing or unknown.
+    var isAirPodsMax: Bool {
+        if let productID = modelUID?.split(separator: " ").first?.lowercased(),
+           Self.airPodsMaxProductIDs.contains(productID) {
+            return true
+        }
+        return name.localizedCaseInsensitiveContains("AirPods Max")
     }
 
     var currentProfile: BluetoothAudioProfile? {
@@ -129,10 +211,17 @@ protocol BluetoothAudioHardwareProviding: AnyObject, Sendable {
     func transportType(_ deviceID: AudioDeviceID) -> UInt32?
     func deviceName(_ deviceID: AudioDeviceID) -> String?
     func deviceUID(_ deviceID: AudioDeviceID) -> String?
+    /// `kAudioDevicePropertyModelUID`; fakes that don't care get `nil` from the default below.
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String?
+    /// True if any process other than `excludingPID` (and CoreSpeech) is actively running audio input.
+    /// Blocking CoreAudio XPC; never call on the main thread.
+    func isExternalMicActive(excludingPID: pid_t) -> Bool
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double
     func streamCount(_ deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Int
     func relatedDevices(_ deviceID: AudioDeviceID) -> [AudioDeviceID]
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool
+    /// `'shal'`: `nil` when the property is missing or the read fails.
+    func stereoHFPAllowed(_ deviceID: AudioDeviceID) -> Bool?
     func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool
     func isFormatSettable(_ deviceID: AudioDeviceID) -> Bool
     func currentAudioProfile(_ deviceID: AudioDeviceID) -> UInt32?
@@ -157,37 +246,106 @@ protocol BluetoothAudioHardwareProviding: AnyObject, Sendable {
     func discoverBluetoothHeadsets() -> [BluetoothHeadsetDevice]
 }
 
+/// Manages a CoreAudio property listener registered via `AudioObjectAddPropertyListener`.
+/// Uses a C function pointer plus integer handle instead of `AudioObjectAddPropertyListenerBlock`
+/// because Swift re-bridges `AudioObjectPropertyListenerBlock` closures into distinct ObjC block
+/// pointers across add and remove calls, causing `AudioObjectRemovePropertyListenerBlock` to leak.
 final class CoreAudioListenerToken: @unchecked Sendable {
+    private final class Context: @unchecked Sendable {
+        let queue: DispatchQueue
+        let block: @Sendable () -> Void
+        private let lock = NSLock()
+        private var invalidated = false
+
+        init(queue: DispatchQueue, block: @escaping @Sendable () -> Void) {
+            self.queue = queue
+            self.block = block
+        }
+
+        var isInvalidated: Bool {
+            lock.withLock { invalidated }
+        }
+
+        func markInvalidated() {
+            lock.withLock { invalidated = true }
+        }
+    }
+
+    private static let registryLock = NSLock()
+    private static var nextTokenID: UInt = 1
+    private static var registry: [UInt: Context] = [:]
+
+    private static let trampoline: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+        guard let clientData else { return noErr }
+        let id = UInt(bitPattern: clientData)
+        guard let context = registryLock.withLock({ registry[id] }) else {
+            return noErr
+        }
+        context.queue.async {
+            guard !context.isInvalidated else { return }
+            context.block()
+        }
+        return noErr
+    }
+
     private let objectID: AudioObjectID
     private var address: AudioObjectPropertyAddress
-    private let queue: DispatchQueue
-    private let listenerBlock: AudioObjectPropertyListenerBlock
+    private let tokenID: UInt
     private let lock = NSLock()
     private var invalidated = false
 
-    init(
+    static func register(
         objectID: AudioObjectID,
         address: AudioObjectPropertyAddress,
         queue: DispatchQueue,
-        listenerBlock: @escaping AudioObjectPropertyListenerBlock
+        block: @escaping @Sendable () -> Void
+    ) -> CoreAudioListenerToken? {
+        let context = Context(queue: queue, block: block)
+        let id: UInt = registryLock.withLock {
+            let assigned = nextTokenID
+            nextTokenID &+= 1
+            if nextTokenID == 0 { nextTokenID = 1 }
+            registry[assigned] = context
+            return assigned
+        }
+        guard let clientData = UnsafeMutableRawPointer(bitPattern: id) else {
+            registryLock.withLock { _ = registry.removeValue(forKey: id) }
+            return nil
+        }
+
+        var addr = address
+        let status = AudioObjectAddPropertyListener(objectID, &addr, Self.trampoline, clientData)
+        guard status == noErr else {
+            registryLock.withLock { _ = registry.removeValue(forKey: id) }
+            return nil
+        }
+        return CoreAudioListenerToken(objectID: objectID, address: address, tokenID: id)
+    }
+
+    private init(
+        objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        tokenID: UInt
     ) {
         self.objectID = objectID
         self.address = address
-        self.queue = queue
-        self.listenerBlock = listenerBlock
+        self.tokenID = tokenID
     }
 
     func invalidate() {
-        lock.lock()
-        if invalidated {
-            lock.unlock()
-            return
+        let shouldRemove: Bool = lock.withLock {
+            if invalidated { return false }
+            invalidated = true
+            return true
         }
-        invalidated = true
-        lock.unlock()
+        guard shouldRemove else { return }
+
+        let removed = Self.registryLock.withLock { Self.registry.removeValue(forKey: tokenID) }
+        removed?.markInvalidated()
 
         var addr = address
-        _ = AudioObjectRemovePropertyListenerBlock(objectID, &addr, queue, listenerBlock)
+        let clientData = UnsafeMutableRawPointer(bitPattern: tokenID)
+        _ = AudioObjectRemovePropertyListener(objectID, &addr, Self.trampoline, clientData)
     }
 
     deinit {
@@ -269,6 +427,55 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
         return getCFStringProperty(objectID: deviceID, selector: kAudioDevicePropertyDeviceUID)
     }
 
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String? {
+        guard deviceID != 0 else { return nil }
+        return getCFStringProperty(objectID: deviceID, selector: kAudioDevicePropertyModelUID)
+    }
+
+    func isExternalMicActive(excludingPID: pid_t) -> Bool {
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size
+        ) == noErr, size > 0 else {
+            return false
+        }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var processIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &size, &processIDs
+        ) == noErr else {
+            return false
+        }
+
+        for procID in processIDs where procID != 0 {
+            guard getUInt32Property(objectID: procID, selector: kAudioProcessPropertyIsRunningInput) == 1 else {
+                continue
+            }
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            if AudioObjectGetPropertyData(procID, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
+               pid == excludingPID {
+                continue
+            }
+            if let bundleID = getCFStringProperty(objectID: procID, selector: kAudioProcessPropertyBundleID),
+               bundleID == "com.apple.CoreSpeech" {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
     func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double {
         guard deviceID != 0 else { return 0 }
         var address = AudioObjectPropertyAddress(
@@ -318,6 +525,11 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
     func stereoHFPSupported(_ deviceID: AudioDeviceID) -> Bool {
         guard deviceID != 0 else { return false }
         return getUInt32Property(objectID: deviceID, selector: BluetoothAudioProperty.stereoHFPSupported) == 1
+    }
+
+    func stereoHFPAllowed(_ deviceID: AudioDeviceID) -> Bool? {
+        guard deviceID != 0 else { return nil }
+        return getUInt32Property(objectID: deviceID, selector: BluetoothAudioProperty.stereoHFPAllowed).map { $0 == 1 }
     }
 
     func stereoHFPEnabled(_ deviceID: AudioDeviceID) -> Bool {
@@ -480,17 +692,11 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
         queue: DispatchQueue,
         block: @escaping @Sendable () -> Void
     ) -> CoreAudioListenerToken? {
-        var addr = address
-        let listenerBlock: AudioObjectPropertyListenerBlock = { _, _ in
-            block()
-        }
-        let status = AudioObjectAddPropertyListenerBlock(objectID, &addr, queue, listenerBlock)
-        guard status == noErr else { return nil }
-        return CoreAudioListenerToken(
+        CoreAudioListenerToken.register(
             objectID: objectID,
             address: address,
             queue: queue,
-            listenerBlock: listenerBlock
+            block: block
         )
     }
 
@@ -533,6 +739,9 @@ final class CoreAudioBluetoothHardware: BluetoothAudioHardwareProviding, @unchec
 }
 
 extension BluetoothAudioHardwareProviding {
+    func deviceModelUID(_ deviceID: AudioDeviceID) -> String? { nil }
+    func isExternalMicActive(excludingPID: pid_t) -> Bool { false }
+
     // MARK: - Device Discovery
 
     func discoverBluetoothHeadsets() -> [BluetoothHeadsetDevice] {
@@ -565,8 +774,10 @@ extension BluetoothAudioHardwareProviding {
                 inputDeviceID: inputID,
                 name: name,
                 outputUID: uid,
+                modelUID: deviceModelUID(dev),
                 transportType: transport,
                 stereoHFPSupported: stereoHFPSupported(dev),
+                stereoHFPAllowed: stereoHFPAllowed(dev),
                 stereoHFPEnabled: stereoHFPEnabled(dev),
                 formatSettable: isFormatSettable(dev),
                 currentProfileRaw: currentAudioProfile(dev),
@@ -577,15 +788,7 @@ extension BluetoothAudioHardwareProviding {
             ))
         }
 
-        return results.sorted { lhs, rhs in
-            if lhs.canUseStereoHFP != rhs.canUseStereoHFP {
-                return lhs.canUseStereoHFP && !rhs.canUseStereoHFP
-            }
-            if lhs.isDefaultOutput != rhs.isDefaultOutput {
-                return lhs.isDefaultOutput && !rhs.isDefaultOutput
-            }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
+        return results.sorted(by: BluetoothHeadsetDevice.discoveryOrder)
     }
 
     fileprivate func findPairedInputDevice(

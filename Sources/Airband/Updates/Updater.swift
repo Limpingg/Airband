@@ -1,66 +1,88 @@
 import AppKit
-import Combine
 import Foundation
 
-/// Updates Airband from the git checkout it was built from.
+/// What the menu bar shows about updates. Every state renders as a badge dot and a menu row.
+enum UpdateStatus: Equatable {
+    case idle
+    case checking
+    case upToDate
+    /// Found on GitHub, not yet built (automatic installs are off).
+    case available(version: String)
+    /// Kept for the menu's switch statements. This updater builds from source, so it never downloads.
+    case downloading(version: String, progress: Double?)
+    /// Built and waiting for a moment when restarting won't interrupt you.
+    case readyToInstall(version: String)
+    /// Pulling and building in the background.
+    case installing(version: String)
+    case failed(message: String)
+
+    var version: String? {
+        switch self {
+        case .available(let v), .downloading(let v, _), .readyToInstall(let v), .installing(let v):
+            return v
+        case .idle, .checking, .upToDate, .failed:
+            return nil
+        }
+    }
+
+    /// True when the menu bar icon should carry the update dot.
+    var hasUpdate: Bool { version != nil }
+}
+
+/// Updates Airband from the git checkout it was built from. No third party update service.
 ///
-/// `build-app.sh` writes that folder into Info.plist as `AirbandSourcePath`. A check runs
+/// `build-app.sh` records that folder in Info.plist as `AirbandSourcePath`. A check runs
 /// `git fetch` there and counts commits the local branch is missing.
 ///
-/// With "Install Updates Automatically" on, everything happens in the background with no windows:
+/// With "Install Updates Automatically" on, it all happens in the background with no windows:
 /// 1. `git pull --ff-only` and `scripts/build-app.sh` run while Airband keeps working.
 ///    If either fails, nothing is replaced.
 /// 2. Airband waits until a restart won't interrupt you (see `isSafeToRestart`).
-/// 3. A detached helper waits for Airband to quit, swaps the new build into place and relaunches it.
+/// 3. A detached helper waits for Airband to quit, swaps the new build in and relaunches it.
 ///
-/// Output goes to ~/Library/Logs/Airband/update.log. The app never downloads or runs code
-/// it didn't build from that folder.
+/// Output goes to ~/Library/Logs/Airband/update.log.
 @MainActor
-final class SourceUpdater: ObservableObject {
-    enum Status: Equatable {
-        /// No source folder recorded, or it no longer holds a git checkout.
-        case unavailable(String)
-        case idle
-        case checking
-        case upToDate
-        case available(commits: Int)
-        case building
-        /// Built and waiting for a moment when restarting won't interrupt you.
-        case readyToRestart
-        case failed(String)
-    }
-
-    @Published private(set) var status: Status = .idle
-    @Published private(set) var lastChecked: Date?
-
-    @Published var checksAutomatically: Bool {
+final class Updater {
+    private(set) var status: UpdateStatus = .idle {
         didSet {
-            defaults.set(checksAutomatically, forKey: Keys.checksAutomatically)
-            scheduleTimer()
+            if status != oldValue { onStatusChange?(status) }
         }
     }
 
-    @Published var installsAutomatically: Bool {
-        didSet {
-            defaults.set(installsAutomatically, forKey: Keys.installsAutomatically)
-            if installsAutomatically, case .available = status { installUpdate() }
-        }
-    }
+    var onStatusChange: ((UpdateStatus) -> Void)?
 
     /// Set by the app delegate. Returning false postpones the restart, never the build.
     var isSafeToRestart: () -> Bool = { true }
 
-    var hasUpdate: Bool {
+    /// False when this build has no usable source folder (moved, deleted, or a test instance).
+    private(set) var isRunning = false
+    /// Why `isRunning` is false, for the menu subtitle.
+    private(set) var unavailableReason: String?
+
+    var hasUpdate: Bool { status.hasUpdate }
+    var availableVersion: String? { status.version }
+
+    var canCheckForUpdates: Bool {
+        guard isRunning else { return false }
         switch status {
-        case .available, .readyToRestart: return true
-        default: return false
+        case .checking, .installing, .downloading, .readyToInstall: return false
+        default: return true
         }
     }
 
-    var canCheck: Bool {
-        switch status {
-        case .unavailable, .checking, .building, .readyToRestart: return false
-        default: return true
+    var checksAutomatically: Bool {
+        get { defaults.bool(forKey: Keys.checksAutomatically) }
+        set {
+            defaults.set(newValue, forKey: Keys.checksAutomatically)
+            scheduleTimer()
+        }
+    }
+
+    var installsAutomatically: Bool {
+        get { defaults.bool(forKey: Keys.installsAutomatically) }
+        set {
+            defaults.set(newValue, forKey: Keys.installsAutomatically)
+            if newValue, case .available = status { startInstall() }
         }
     }
 
@@ -81,33 +103,42 @@ final class SourceUpdater: ObservableObject {
     private var timer: Timer?
     private var restartTimer: Timer?
     private var launchCheck: Task<Void, Never>?
+    /// The user clicked Install & Restart while the build was still running.
+    private var restartWhenBuilt = false
 
     nonisolated static var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Airband/update.log")
     }
 
-    init(defaults: UserDefaults = .standard, bundle: Bundle = .main) {
+    /// - Parameter startUpdater: pass false in tests to exercise state handling without git.
+    init(defaults: UserDefaults = .standard, bundle: Bundle = .main, startUpdater: Bool = true) {
         defaults.register(defaults: [
             Keys.checksAutomatically: true,
             Keys.installsAutomatically: true,
         ])
         self.defaults = defaults
-        self.checksAutomatically = defaults.bool(forKey: Keys.checksAutomatically)
-        self.installsAutomatically = defaults.bool(forKey: Keys.installsAutomatically)
+
+        guard startUpdater else {
+            sourcePath = nil
+            unavailableReason = "Unavailable in this build"
+            return
+        }
 
         let path = bundle.object(forInfoDictionaryKey: "AirbandSourcePath") as? String
-        self.sourcePath = path
-
         guard let path, !path.isEmpty else {
-            status = .unavailable("Unavailable in this build")
+            sourcePath = nil
+            unavailableReason = "Unavailable in this build"
             return
         }
         guard FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(".git")) else {
-            status = .unavailable("Source folder moved or deleted")
+            sourcePath = nil
+            unavailableReason = "Source folder moved or deleted"
             EventLog.shared.log("Updates: no git checkout at \(path)")
             return
         }
+        sourcePath = path
+        isRunning = true
 
         if let previous = defaults.string(forKey: Keys.installedFromCommit) {
             defaults.removeObject(forKey: Keys.installedFromCommit)
@@ -126,10 +157,16 @@ final class SourceUpdater: ObservableObject {
         }
     }
 
+    #if DEBUG
+    func setStatusForTesting(_ newStatus: UpdateStatus) {
+        status = newStatus
+    }
+    #endif
+
     // MARK: - Public
 
     func checkForUpdates() {
-        guard canCheck, let path = sourcePath else { return }
+        guard canCheckForUpdates, let path = sourcePath else { return }
         status = .checking
         EventLog.shared.log("Updates: checking \(path)")
 
@@ -137,12 +174,11 @@ final class SourceUpdater: ObservableObject {
             let result = Self.runCheck(sourcePath: path)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.lastChecked = Date()
                 self.status = result
                 switch result {
-                case .available(let n):
-                    EventLog.shared.log("Updates: \(n) new commit\(n == 1 ? "" : "s") on GitHub")
-                    if self.installsAutomatically { self.installUpdate() }
+                case .available(let version):
+                    EventLog.shared.log("Updates: \(version) on GitHub")
+                    if self.installsAutomatically { self.startInstall() }
                 case .upToDate:
                     EventLog.shared.log("Updates: up to date")
                 case .failed(let why):
@@ -154,21 +190,28 @@ final class SourceUpdater: ObservableObject {
         }
     }
 
-    /// Pulls and builds in the background, then restarts once that won't interrupt you.
-    /// Clicking the menu row passes `restartNow: true`; that click counts as permission to restart.
-    func installUpdate(restartNow: Bool = false) {
-        guard let path = sourcePath else { return }
+    /// The menu's "Install & Restart". The click is permission to restart as soon as the build is done.
+    func installAndRestart() {
         switch status {
-        case .building:
-            return
-        case .readyToRestart:
-            if restartNow { restart() }
-            return
+        case .readyToInstall:
+            restart()
+        case .installing, .downloading:
+            restartWhenBuilt = true
+        case .available:
+            restartWhenBuilt = true
+            startInstall()
         default:
             break
         }
+    }
 
-        status = .building
+    // MARK: - Private
+
+    private func startInstall() {
+        guard let path = sourcePath else { return }
+        let version = status.version ?? "update"
+        if case .installing = status { return }
+        status = .installing(version: version)
         EventLog.shared.log("Updates: pulling and building in the background (log: ~/Library/Logs/Airband/update.log)")
 
         Task.detached(priority: .utility) {
@@ -179,26 +222,25 @@ final class SourceUpdater: ObservableObject {
                 case .success(let fromCommit):
                     EventLog.shared.log("Updates: new build ready; restarting when it won't interrupt you")
                     self.defaults.set(fromCommit, forKey: Keys.installedFromCommit)
-                    self.status = .readyToRestart
-                    if restartNow || self.isSafeToRestart() {
+                    self.status = .readyToInstall(version: version)
+                    if self.restartWhenBuilt || self.isSafeToRestart() {
                         self.restart()
                     } else {
                         self.scheduleRestartPolling()
                     }
                 case .failure(let why):
+                    self.restartWhenBuilt = false
                     EventLog.shared.log("Updates: build failed, nothing replaced (\(why)). See ~/Library/Logs/Airband/update.log")
-                    self.status = .failed("Build failed. See ~/Library/Logs/Airband/update.log")
+                    self.status = .failed(message: "Build failed. See ~/Library/Logs/Airband/update.log")
                 }
             }
         }
     }
 
-    // MARK: - Private
-
     private func scheduleTimer() {
         timer?.invalidate()
         timer = nil
-        guard checksAutomatically, sourcePath != nil else { return }
+        guard checksAutomatically, isRunning else { return }
         let t = Timer.scheduledTimer(withTimeInterval: Self.checkInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkForUpdates() }
         }
@@ -210,7 +252,7 @@ final class SourceUpdater: ObservableObject {
         restartTimer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: Self.restartPollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.status == .readyToRestart else { return }
+                guard let self, case .readyToInstall = self.status else { return }
                 if self.isSafeToRestart() { self.restart() }
             }
         }
@@ -271,7 +313,7 @@ final class SourceUpdater: ObservableObject {
         } catch {
             EventLog.shared.log("Updates: couldn't start the restart helper (\(error.localizedDescription))")
             defaults.removeObject(forKey: Keys.installedFromCommit)
-            status = .failed("Couldn't restart. Quit and reopen Airband.")
+            status = .failed(message: "Couldn't restart. Quit and reopen Airband.")
             return
         }
 
@@ -279,16 +321,26 @@ final class SourceUpdater: ObservableObject {
         NSApp.terminate(nil)
     }
 
-    private nonisolated static func runCheck(sourcePath path: String) -> Status {
-        let fetch = git(["fetch", "--quiet", "origin"], in: path, timeout: gitTimeout)
+    private nonisolated static func runCheck(sourcePath path: String) -> UpdateStatus {
+        let fetch = git(["fetch", "--quiet", "--tags", "origin"], in: path, timeout: gitTimeout)
         guard fetch.status == 0 else {
-            return .failed(fetch.timedOut ? "timed out" : summarize(fetch.output, fallback: "couldn't reach GitHub"))
+            return .failed(message: fetch.timedOut ? "timed out" : summarize(fetch.output, fallback: "couldn't reach GitHub"))
         }
         let count = git(["rev-list", "--count", "HEAD..@{u}"], in: path, timeout: gitTimeout)
         guard count.status == 0, let n = Int(count.output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return .failed(summarize(count.output, fallback: "no upstream branch"))
+            return .failed(message: summarize(count.output, fallback: "no upstream branch"))
         }
-        return n > 0 ? .available(commits: n) : .upToDate
+        guard n > 0 else { return .upToDate }
+
+        // Name the update after the newest tag on GitHub when there is one, otherwise the change count.
+        let tag = git(["describe", "--tags", "--abbrev=0", "@{u}"], in: path, timeout: 10)
+        let tagName = tag.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = git(["describe", "--tags", "--abbrev=0", "HEAD"], in: path, timeout: 10)
+            .output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tag.status == 0, !tagName.isEmpty, tagName != current {
+            return .available(version: tagName)
+        }
+        return .available(version: "\(n) new change\(n == 1 ? "" : "s")")
     }
 
     private enum BuildResult: Sendable {

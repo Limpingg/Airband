@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Builds dist/Airband.app (local, no auto updater): release binary, the
-# Liquid Glass icon (Assets.car + AppIcon.icns),
-# and an inside-out code signature (no --deep).
+# Builds dist/Airband.app: release binary, language resources, the app icon,
+# and an ad hoc code signature. No third party frameworks.
+#
+# Works with full Xcode or the Command Line Tools alone. Without Xcode's actool,
+# the icon is a plain AppIcon.icns made with sips and iconutil.
 #
 # Environment:
-#   DEVELOPER_DIR   Xcode to build with (default: /Applications/Xcode.app/Contents/Developer)
-#   VERSION         CFBundleShortVersionString (default: value in Resources/Info.plist)
-#   BUILD_NUMBER    CFBundleVersion (default: value in Resources/Info.plist)
-#   SIGN_IDENTITY   codesign identity; "-" for ad-hoc (default).
-#   SANDBOX=1       sign with App Sandbox and no network entitlement, so macOS
-#                   itself blocks every network connection from the app.
+#   DEVELOPER_DIR   Xcode to build with (default: Xcode if installed, else the Command Line Tools)
+#   VERSION         CFBundleShortVersionString (default: derived from git tags/HEAD)
+#   BUILD_NUMBER    CFBundleVersion (default: git rev-list --count HEAD)
+#   SIGN_IDENTITY   codesign identity; "-" for ad hoc (default).
+#   SANDBOX=1       sign with App Sandbox, so macOS blocks every network connection.
+#                   The in-app updater can't run git in the sandbox, so updates stop working.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -63,10 +65,39 @@ cp Resources/Info.plist "${APP}/Contents/Info.plist"
 printf "APPL????" > "${APP}/Contents/PkgInfo"
 
 PLIST="${APP}/Contents/Info.plist"
+# Always derive version & build number from git unless explicitly overridden so
+# local/dev builds can never silently stamp a stale Info.plist version.
+if [[ -z "${VERSION:-}" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    exact_tag="$(git describe --tags --exact-match --match 'v*' 2>/dev/null || true)"
+    dirty_suffix=""
+    [[ -n "$(git status --porcelain 2>/dev/null || true)" ]] && dirty_suffix="-dirty"
+    if [[ -n "$exact_tag" && -z "$dirty_suffix" ]]; then
+        VERSION="${exact_tag#v}"
+    elif desc="$(git describe --tags --long --match 'v*' --abbrev=7 2>/dev/null || true)" && [[ -n "$desc" ]]; then
+        # e.g. v1.1.0-2-g9b1e4f6 -> 1.1.0-dev.2+9b1e4f6
+        base_tag="${desc%-*-g*}"
+        rest="${desc#"${base_tag}-"}"
+        commits_ahead="${rest%-g*}"
+        short_sha="${rest##*-g}"
+        VERSION="${base_tag#v}-dev.${commits_ahead}+${short_sha}${dirty_suffix}"
+    else
+        short_sha="$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
+        VERSION="0.0.0-dev+${short_sha}${dirty_suffix}"
+    fi
+fi
+if [[ -z "${BUILD_NUMBER:-}" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    BUILD_NUMBER="$(git rev-list --count HEAD)"
+fi
 [[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
 [[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$PLIST"
 # Record where this build came from so the in-app updater can git pull and rebuild here.
 plutil -replace AirbandSourcePath -string "$(pwd)" "$PLIST"
+echo "==> Stamped version $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST"))"
+
+echo "==> Copying native language resources"
+for localization in Sources/Airband/Resources/*.lproj; do
+    ditto "$localization" "${APP}/Contents/Resources/$(basename "$localization")"
+done
 
 if xcrun --find actool >/dev/null 2>&1; then
 echo "==> Compiling Resources/AppIcon.icon (Liquid Glass Assets.car + AppIcon.icns fallback)"
@@ -87,6 +118,14 @@ for f in Assets.car AppIcon.icns; do
         exit 1
     fi
 done
+if ! xcrun assetutil --info "${APP}/Contents/Resources/Assets.car" | grep -q '"AssetType" : "IconImageStack"'; then
+    echo "error: Assets.car has no AppIcon icon stack" >&2
+    exit 1
+fi
+if [[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$PLIST")" != "AppIcon" ]]; then
+    echo "error: Info.plist CFBundleIconName must be AppIcon" >&2
+    exit 1
+fi
 else
 echo "==> actool not found (no full Xcode); building a plain AppIcon.icns with sips + iconutil"
 ICON_TMP="$(mktemp -d)"
@@ -112,4 +151,25 @@ fi
 "${sign[@]}" --entitlements "$ENTITLEMENTS" "$APP"
 
 codesign --verify --deep --strict --verbose=2 "$APP"
+
+echo "==> Checking entitlements"
+ENT_TMP="$(mktemp)"
+trap 'rm -f "$ENT_TMP"' EXIT
+entitlement() { # <path> <key>: prints the value, or nothing if absent
+    codesign -d --entitlements - --xml "$1" >"$ENT_TMP" 2>/dev/null || true
+    [[ -s "$ENT_TMP" ]] || return 0
+    /usr/libexec/PlistBuddy -c "Print :$2" "$ENT_TMP" 2>/dev/null || true
+}
+if [[ "${SANDBOX:-0}" == "1" && "$(entitlement "$APP" com.apple.security.app-sandbox)" != "true" ]]; then
+    echo "error: SANDBOX=1 but ${APP} isn't sandboxed" >&2
+    exit 1
+fi
+if [[ -n "$(entitlement "$APP" com.apple.security.network.client)" ]]; then
+    echo "error: ${APP} must not have com.apple.security.network.client" >&2
+    exit 1
+fi
+if [[ -n "$(entitlement "$APP" com.apple.security.device.bluetooth)" ]]; then
+    echo "error: ${APP} must not have com.apple.security.device.bluetooth" >&2
+    exit 1
+fi
 echo "==> Built ${APP}"

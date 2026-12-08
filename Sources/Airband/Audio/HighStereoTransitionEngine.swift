@@ -36,7 +36,7 @@ struct HighStereoTimingConfig: Sendable {
 
 enum HighStereoEngageOutcome: Equatable, Sendable {
     /// btfo=1 was accepted. `reachedSCO` is false if 'avcp' never reported 'tsco' within the timeout.
-    case engaged(keeperHolding: Bool, reachedSCO: Bool)
+    case engaged(keeperHolding: Bool, reachedSCO: Bool, outputWasBusy: Bool)
     /// Output IO was running, so btfo=1 would land in 24 kHz Low Stereo. Nothing was sent.
     case outputBusy
     /// The device is already in 'tsco' (another app's mic session); BTAudioHALPlugin would ignore btfo=1.
@@ -91,11 +91,18 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         outputID: AudioDeviceID,
         inputID: AudioDeviceID,
         holdInput: Bool,
+        allowBusyOutput: Bool = false,
         generation: UInt64,
         completion: @escaping @Sendable (HighStereoEngageOutcome) -> Void
     ) {
         queue.async { [self] in
-            completion(performEngage(outputID: outputID, inputID: inputID, holdInput: holdInput, generation: generation))
+            completion(performEngage(
+                outputID: outputID,
+                inputID: inputID,
+                holdInput: holdInput,
+                allowBusyOutput: allowBusyOutput,
+                generation: generation
+            ))
         }
     }
 
@@ -111,17 +118,11 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         }
     }
 
-    /// Start InputKeeper on an already engaged device, normally only once it's in 'tsco'.
-    /// `requireSCO: false` is the fallback for links that never reach 'tsco' on their own after btfo=1.
-    func startKeeper(
-        outputID: AudioDeviceID,
-        inputID: AudioDeviceID,
-        requireSCO: Bool = true,
-        completion: @escaping @Sendable (Bool) -> Void
-    ) {
+    /// Start InputKeeper on an already engaged device, only once it's in 'tsco'.
+    func startKeeper(outputID: AudioDeviceID, inputID: AudioDeviceID, completion: @escaping @Sendable (Bool) -> Void) {
         queue.async { [self] in
             guard engagedOutputID == outputID, inputID != 0,
-                  !requireSCO || hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.sco.rawValue
+                  hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.sco.rawValue
             else {
                 completion(false)
                 return
@@ -166,6 +167,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         outputID: AudioDeviceID,
         inputID: AudioDeviceID,
         holdInput: Bool,
+        allowBusyOutput: Bool,
         generation: UInt64
     ) -> HighStereoEngageOutcome {
         guard isCurrent(generation) else { return .cancelled }
@@ -174,40 +176,55 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         let profile = hardware.currentAudioProfile(outputID)
         if engagedOutputID == outputID && profile == BluetoothAudioProfile.sco.rawValue {
             let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
-            return .engaged(keeperHolding: held, reachedSCO: true)
+            return .engaged(keeperHolding: held, reachedSCO: true, outputWasBusy: false)
         }
 
         // BTAudioHALPlugin ignores btfo=1 while already in tsco ("HFPStereo HFP->HFP change format, ignore").
         if profile == BluetoothAudioProfile.sco.rawValue {
-            // Another app holds the mic: wait for its session to end and 'avcp' to return to 'tacl'.
+            // macOS only enters 48 kHz SCO when btfo=1 is already latched (for example after a
+            // brief case-in/case-out reconnect where Airband forgot the device without sending btfo=0).
+            if hardware.nominalSampleRate(outputID) >= 44_100.0 {
+                EventLog.shared.log(
+                    "Device \(outputID) is already in 48 kHz High Stereo SCO; adopting active session"
+                )
+                engagedOutputID = outputID
+                let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
+                return .engaged(keeperHolding: held, reachedSCO: true, outputWasBusy: false)
+            }
+
+            // A real external mic session (call, dictation) holds mono/low SCO: wait for it to finish.
             if inputID != 0 && hardware.isRunningSomewhere(inputID) {
                 return .waitingForA2DP
             }
-            // Nobody is using the mic, so this is Stereo HFP left over from before a disconnect
-            // (AirPods keep btfo=1 across a reconnect) or a crash. It never drops back to 'tacl'
-            // on its own, so waiting would hang forever.
-            if hardware.nominalSampleRate(outputID) >= 44_100 {
-                EventLog.shared.log("Device \(outputID) came back already in 48 kHz Stereo HFP with no mic in use; adopting it")
-                engagedOutputID = outputID
-                let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
-                return .engaged(keeperHolding: held, reachedSCO: true)
-            }
-            EventLog.shared.log("Device \(outputID) is in leftover low rate Stereo HFP with no mic in use; sending btfo=0 to reset it")
-            hardware.setBluetoothFormat(outputID, format: BluetoothAudioProperty.formatA2DP)
-            let backInA2DP = poll(interval: timing.a2dpPollInterval, timeout: timing.a2dpWaitTimeout) {
+
+            // Idle low/mono SCO (e.g., orphaned btfo=1 after a disconnect blip): clear btfo=0 to
+            // drop back to A2DP before re-engaging cleanly. If an unseen mic client still holds
+            // SCO, BTAudioHALPlugin ignores btfo=0 and we fall back to waiting for A2DP.
+            EventLog.shared.log(
+                "Device \(outputID) is in idle SCO (\(Int(hardware.nominalSampleRate(outputID))) Hz); clearing btfo=0 before re-engaging"
+            )
+            _ = hardware.setBluetoothFormat(outputID, format: BluetoothAudioProperty.formatA2DP)
+            let returnedToA2DP = poll(interval: timing.a2dpPollInterval, timeout: timing.a2dpWaitTimeout) {
                 !self.isCurrent(generation)
+                    || !self.hardware.isAlive(outputID)
                     || self.hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.a2dp.rawValue
             }
             guard isCurrent(generation) else { return .cancelled }
-            guard backInA2DP else { return .waitingForA2DP }
-            // Back in A2DP: fall through to the normal btfo=1 path.
+            guard hardware.isAlive(outputID) else { return .failed(kAudioHardwareBadDeviceError) }
+            guard returnedToA2DP, hardware.currentAudioProfile(outputID) == BluetoothAudioProfile.a2dp.rawValue else {
+                return .waitingForA2DP
+            }
         }
 
         // BTUnifiedAudioDevice::SetFormat only sets mSCOFormatUpgradeStereo (48 kHz High Stereo)
         // when the virtual output device's IO count is 0. Otherwise SelectHFPCodec picks 24 kHz Low Stereo.
-        if hardware.isRunningSomewhere(outputID) {
-            EventLog.shared.log("Output IO is running on device \(outputID); holding off btfo=1 to avoid 24 kHz Low Stereo")
-            return .outputBusy
+        let outputWasBusy = hardware.isRunningSomewhere(outputID)
+        if outputWasBusy {
+            guard allowBusyOutput else {
+                EventLog.shared.log("Output IO is running on device \(outputID); holding off btfo=1 to avoid 24 kHz Low Stereo")
+                return .outputBusy
+            }
+            EventLog.shared.log("Output IO is running on device \(outputID); sending btfo=1 anyway (falls back to waiting for a pause if it lands in 24 kHz)")
         }
 
         volume.prepareForEntry(outputDeviceID: outputID)
@@ -235,7 +252,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
             EventLog.shared.log(
                 "Device \(outputID) didn't report 'tsco' within \(Int(timing.scoWaitTimeout * 1000))ms of btfo=1; deferring InputKeeper"
             )
-            return .engaged(keeperHolding: false, reachedSCO: false)
+            return .engaged(keeperHolding: false, reachedSCO: false, outputWasBusy: outputWasBusy)
         }
 
         // Idle entry: put the saved A2DP volume back now instead of leaving bluetoothd's cached HFP level.
@@ -245,7 +262,7 @@ final class HighStereoTransitionEngine: @unchecked Sendable {
         guard isCurrent(generation) else { return .cancelled }
 
         let held = holdInput && inputID != 0 ? keeper.startHolding(inputDeviceID: inputID) : false
-        return .engaged(keeperHolding: held, reachedSCO: true)
+        return .engaged(keeperHolding: held, reachedSCO: true, outputWasBusy: outputWasBusy)
     }
 
     private func performRelease(outputID: AudioDeviceID, inputID: AudioDeviceID, reason: String, waitForA2DP: Bool) {

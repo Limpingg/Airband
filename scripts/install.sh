@@ -11,11 +11,16 @@ fail() { printf '\nerror: %s\n' "$1" >&2; exit 1; }
 say "Checking your Mac"
 [[ "$(uname -m)" == "arm64" ]] || fail "Airband needs an Apple silicon Mac (M1 or newer)."
 major="$(sw_vers -productVersion | cut -d. -f1)"
-(( major >= 26 )) || fail "Airband needs macOS 26 or newer. You have $(sw_vers -productVersion)."
+(( major >= 15 )) || fail "Airband needs macOS 15 Sequoia or newer. You have $(sw_vers -productVersion)."
 
 if ! xcode-select -p >/dev/null 2>&1; then
     xcode-select --install || true
     fail "Apple's Command Line Tools are installing now. When the installer finishes, run ./scripts/install.sh again."
+fi
+
+sdk="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo 0)"
+if (( ${sdk%%.*} < 26 )); then
+    fail "Your Command Line Tools are too old (macOS SDK ${sdk}). Open System Settings > General > Software Update and install the latest Command Line Tools, then run ./scripts/install.sh again."
 fi
 
 if pgrep -x Airband >/dev/null 2>&1; then
