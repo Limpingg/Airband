@@ -38,6 +38,11 @@ Newer AirPods support a better mode Apple calls **Stereo HFP**. It carries 48 kH
 
 ## Install
 
+There are two ways in. Pick one.
+
+* **Download (quickest):** grab **Airband.dmg** from the [latest release](https://github.com/Limpingg/Airband/releases/latest), drag Airband into Applications and open it. macOS blocks the first launch because the app isn't signed by Apple: go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. Downloaded builds don't update themselves.
+* **Build from source (recommended):** a few Terminal commands, below. You get silent automatic updates.
+
 ### Step 1: get the code
 
 Open **Terminal** (press Command + Space, type Terminal, press Return) and paste:

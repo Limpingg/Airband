@@ -10,6 +10,8 @@
 #   VERSION         CFBundleShortVersionString (default: derived from git tags/HEAD)
 #   BUILD_NUMBER    CFBundleVersion (default: git rev-list --count HEAD)
 #   SIGN_IDENTITY   codesign identity; "-" for ad hoc (default).
+#   RELEASE_BUILD=1 build for a downloadable release: no source folder recorded,
+#                   so the in-app updater stays off.
 #   SANDBOX=1       sign with App Sandbox, so macOS blocks every network connection.
 #                   The in-app updater can't run git in the sandbox, so updates stop working.
 set -euo pipefail
@@ -91,7 +93,10 @@ fi
 [[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
 [[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$PLIST"
 # Record where this build came from so the in-app updater can git pull and rebuild here.
-plutil -replace AirbandSourcePath -string "$(pwd)" "$PLIST"
+# Release downloads (RELEASE_BUILD=1) have no source folder on the user's Mac, so they skip it.
+if [[ "${RELEASE_BUILD:-0}" != "1" ]]; then
+    plutil -replace AirbandSourcePath -string "$(pwd)" "$PLIST"
+fi
 echo "==> Stamped version $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST"))"
 
 echo "==> Copying native language resources"

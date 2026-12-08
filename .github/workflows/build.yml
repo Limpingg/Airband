@@ -1,0 +1,60 @@
+name: Build
+
+# Every push: compile, test and build the app on a GitHub Mac.
+# A pushed v* tag also packages Airband.dmg and Airband.zip and publishes a GitHub release.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # version numbers come from git tags
+
+      - name: Pick the newest Xcode (needs the macOS 26+ SDK)
+        run: |
+          xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)"
+          [[ -n "$xcode" ]] || xcode="/Applications/Xcode.app"
+          echo "DEVELOPER_DIR=${xcode}/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Using $xcode"
+          DEVELOPER_DIR="${xcode}/Contents/Developer" xcrun --sdk macosx --show-sdk-version
+
+      - name: Test
+        run: swift test
+
+      - name: Build app
+        run: RELEASE_BUILD=1 ./scripts/build-app.sh
+
+      - name: Package
+        run: |
+          ./scripts/make-dmg.sh
+          ditto -c -k --keepParent dist/Airband.app dist/Airband.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Airband
+          path: |
+            dist/Airband.dmg
+            dist/Airband.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          notes=".github/release-notes/${tag}.md"
+          args=(--title "Airband ${tag}" --verify-tag)
+          if [[ -f "$notes" ]]; then args+=(--notes-file "$notes"); else args+=(--generate-notes); fi
+          gh release create "$tag" dist/Airband.dmg dist/Airband.zip "${args[@]}"

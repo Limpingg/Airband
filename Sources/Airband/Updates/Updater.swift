@@ -128,7 +128,7 @@ final class Updater {
         let path = bundle.object(forInfoDictionaryKey: "AirbandSourcePath") as? String
         guard let path, !path.isEmpty else {
             sourcePath = nil
-            unavailableReason = "Unavailable in this build"
+            unavailableReason = "Downloaded build: get new versions from GitHub Releases"
             return
         }
         guard FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(".git")) else {
