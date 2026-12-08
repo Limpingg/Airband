@@ -1,11 +1,9 @@
 name: Build
 
-# Every push: compile, test and build the app on a GitHub Mac.
-# A pushed v* tag also packages Airband.dmg and Airband.zip and publishes a GitHub release.
+# Run by hand from the Actions tab: compile, test and build the app on a GitHub Mac.
+# GitHub Mac machines often aren't available to free private repos, so releases
+# are normally built on your own Mac with scripts/release.sh.
 on:
-  push:
-    branches: ["**"]
-    tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
@@ -48,7 +46,7 @@ jobs:
             dist/Airband.dmg
             dist/Airband.zip
 
-      - name: Publish release
+      - name: Publish release (only when run on a tag)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
