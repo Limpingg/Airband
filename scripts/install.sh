@@ -18,19 +18,21 @@ if ! xcode-select -p >/dev/null 2>&1; then
     fail "Apple's Command Line Tools are installing now. When the installer finishes, run ./scripts/install.sh again."
 fi
 
-sdk="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo 0)"
+sdk="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
+sdk="${sdk:-0}"
 if (( ${sdk%%.*} < 26 )); then
     fail "Your Command Line Tools are too old (macOS SDK ${sdk}). Open System Settings > General > Software Update and install the latest Command Line Tools, then run ./scripts/install.sh again."
 fi
 
+# Build first. If it fails, the copy you're running stays up and untouched.
+say "Building (this takes about a minute)"
+./scripts/build-app.sh
+
 if pgrep -x Airband >/dev/null 2>&1; then
     say "Quitting the running copy of Airband"
     osascript -e 'tell application id "com.nicolasaustin.airband-local" to quit' >/dev/null 2>&1 || pkill -x Airband || true
-    sleep 2
+    for _ in $(seq 1 50); do pgrep -x Airband >/dev/null 2>&1 || break; sleep 0.2; done
 fi
-
-say "Building (this takes about 30 seconds)"
-./scripts/build-app.sh
 
 say "Installing to /Applications"
 rm -rf /Applications/Airband.app

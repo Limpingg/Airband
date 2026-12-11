@@ -29,8 +29,10 @@ notes=".github/release-notes/${tag}.md"
 
 say "Building the release app"
 # Tag locally first so the app's version reads ${tag#v}, not a dev build number.
-git tag -a "$tag" -m "Airband ${tag}"
-trap 'git tag -d "$tag" >/dev/null 2>&1 || true' ERR
+# If anything fails before the tag is pushed, the local tag is removed again.
+git tag "$tag"
+tag_pushed=0
+trap '[[ "$tag_pushed" == "1" ]] || git tag -d "$tag" >/dev/null 2>&1 || true' EXIT
 RELEASE_BUILD=1 ./scripts/build-app.sh
 
 say "Packaging"
@@ -43,7 +45,7 @@ git fetch -q origin main
 git merge-base --is-ancestor origin/main HEAD || fail "this commit doesn't build on top of main; can't fast forward"
 git push origin "HEAD:main"
 git push origin "$tag"
-trap - ERR
+tag_pushed=1
 gh release create "$tag" dist/Airband.dmg dist/Airband.zip \
     --title "Airband ${tag}" --notes-file "$notes" --verify-tag
 

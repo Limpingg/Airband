@@ -90,6 +90,7 @@ final class Updater {
         static let checksAutomatically = "Airband.updates.checksAutomatically"
         static let installsAutomatically = "Airband.updates.installsAutomatically"
         static let installedFromCommit = "Airband.updates.installedFromCommit"
+        static let failedCommit = "Airband.updates.failedCommit"
     }
 
     private static let checkInterval: TimeInterval = 6 * 60 * 60
@@ -100,6 +101,8 @@ final class Updater {
 
     private let defaults: UserDefaults
     private let sourcePath: String?
+    /// The commit this running app was built from (`AirbandSourceCommit` in Info.plist).
+    private var builtCommit: String?
     private var timer: Timer?
     private var restartTimer: Timer?
     private var launchCheck: Task<Void, Never>?
@@ -138,6 +141,7 @@ final class Updater {
             return
         }
         sourcePath = path
+        builtCommit = bundle.object(forInfoDictionaryKey: "AirbandSourceCommit") as? String
         isRunning = true
 
         if let previous = defaults.string(forKey: Keys.installedFromCommit) {
@@ -170,15 +174,22 @@ final class Updater {
         status = .checking
         EventLog.shared.log("Updates: checking \(path)")
 
+        let built = builtCommit
         Task.detached(priority: .utility) {
-            let result = Self.runCheck(sourcePath: path)
+            let result = Self.runCheck(sourcePath: path, builtCommit: built)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.status = result
-                switch result {
+                self.status = result.status
+                switch result.status {
                 case .available(let version):
-                    EventLog.shared.log("Updates: \(version) on GitHub")
-                    if self.installsAutomatically { self.startInstall() }
+                    EventLog.shared.log("Updates: \(version) available")
+                    guard self.installsAutomatically else { break }
+                    if let target = result.target, target == self.defaults.string(forKey: Keys.failedCommit) {
+                        // Don't rebuild the same broken commit every 6 hours. A click on the update row retries.
+                        EventLog.shared.log("Updates: this version already failed to build; waiting for a newer one")
+                    } else {
+                        self.startInstall()
+                    }
                 case .upToDate:
                     EventLog.shared.log("Updates: up to date")
                 case .failed(let why):
@@ -221,6 +232,7 @@ final class Updater {
                 switch result {
                 case .success(let fromCommit):
                     EventLog.shared.log("Updates: new build ready; restarting when it won't interrupt you")
+                    self.defaults.removeObject(forKey: Keys.failedCommit)
                     self.defaults.set(fromCommit, forKey: Keys.installedFromCommit)
                     self.status = .readyToInstall(version: version)
                     if self.restartWhenBuilt || self.isSafeToRestart() {
@@ -228,8 +240,9 @@ final class Updater {
                     } else {
                         self.scheduleRestartPolling()
                     }
-                case .failure(let why):
+                case .failure(let why, let commit):
                     self.restartWhenBuilt = false
+                    if let commit { self.defaults.set(commit, forKey: Keys.failedCommit) }
                     EventLog.shared.log("Updates: build failed, nothing replaced (\(why)). See ~/Library/Logs/Airband/update.log")
                     self.status = .failed(message: "Build failed. See ~/Library/Logs/Airband/update.log")
                 }
@@ -275,7 +288,7 @@ final class Updater {
         #!/bin/bash
         # Written by Airband's updater. Swaps in the new build after Airband quits.
         pid="$1"; built="$2"; installed="$3"
-        for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
         if [[ "$built" != "$installed" ]]; then
             rm -rf "${installed}.old"
             if mv "$installed" "${installed}.old" && ditto "$built" "$installed"; then
@@ -321,16 +334,37 @@ final class Updater {
         NSApp.terminate(nil)
     }
 
-    private nonisolated static func runCheck(sourcePath path: String) -> UpdateStatus {
+    private struct CheckResult: Sendable {
+        let status: UpdateStatus
+        /// The commit an install would build. Used to avoid rebuilding one that already failed.
+        var target: String?
+    }
+
+    private nonisolated static func revParse(_ ref: String, in path: String) -> String? {
+        let r = git(["rev-parse", ref], in: path, timeout: 10)
+        let hash = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return r.status == 0 && !hash.isEmpty ? hash : nil
+    }
+
+    private nonisolated static func runCheck(sourcePath path: String, builtCommit: String?) -> CheckResult {
         let fetch = git(["fetch", "--quiet", "--tags", "origin"], in: path, timeout: gitTimeout)
         guard fetch.status == 0 else {
-            return .failed(message: fetch.timedOut ? "timed out" : summarize(fetch.output, fallback: "couldn't reach GitHub"))
+            let why = fetch.timedOut ? "timed out" : summarize(fetch.output, fallback: "couldn't reach GitHub")
+            return CheckResult(status: .failed(message: why))
         }
         let count = git(["rev-list", "--count", "HEAD..@{u}"], in: path, timeout: gitTimeout)
         guard count.status == 0, let n = Int(count.output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return .failed(message: summarize(count.output, fallback: "no upstream branch"))
+            return CheckResult(status: .failed(message: summarize(count.output, fallback: "no upstream branch")))
         }
-        guard n > 0 else { return .upToDate }
+        guard n > 0 else {
+            // Nothing new on GitHub, but the folder can still be ahead of the running app:
+            // an earlier pull whose build failed, or a git pull by hand. Build what's there.
+            if let builtCommit, !builtCommit.isEmpty, let head = revParse("HEAD", in: path), head != builtCommit {
+                return CheckResult(status: .available(version: "newer source"), target: head)
+            }
+            return CheckResult(status: .upToDate)
+        }
+        let target = revParse("@{u}", in: path)
 
         // Name the update after the newest tag on GitHub when there is one, otherwise the change count.
         let tag = git(["describe", "--tags", "--abbrev=0", "@{u}"], in: path, timeout: 10)
@@ -338,14 +372,15 @@ final class Updater {
         let current = git(["describe", "--tags", "--abbrev=0", "HEAD"], in: path, timeout: 10)
             .output.trimmingCharacters(in: .whitespacesAndNewlines)
         if tag.status == 0, !tagName.isEmpty, tagName != current {
-            return .available(version: tagName)
+            return CheckResult(status: .available(version: tagName), target: target)
         }
-        return .available(version: "\(n) new change\(n == 1 ? "" : "s")")
+        return CheckResult(status: .available(version: "\(n) new change\(n == 1 ? "" : "s")"), target: target)
     }
 
     private enum BuildResult: Sendable {
         case success(fromCommit: String)
-        case failure(String)
+        /// `commit` is the commit that failed to build, nil when the pull itself failed.
+        case failure(String, commit: String?)
     }
 
     private nonisolated static func runBuild(sourcePath path: String) -> BuildResult {
@@ -356,13 +391,16 @@ final class Updater {
         let pull = git(["pull", "--ff-only"], in: path, timeout: gitTimeout)
         appendLog("$ git pull --ff-only\n" + pull.output)
         guard pull.status == 0 else {
-            return .failure(pull.timedOut ? "git pull timed out" : summarize(pull.output, fallback: "git pull failed"))
+            return .failure(pull.timedOut ? "git pull timed out" : summarize(pull.output, fallback: "git pull failed"), commit: nil)
         }
 
         let build = run("/bin/bash", ["scripts/build-app.sh"], in: path, timeout: buildTimeout)
         appendLog("$ scripts/build-app.sh\n" + build.output)
         guard build.status == 0 else {
-            return .failure(build.timedOut ? "build timed out" : "build-app.sh exited \(build.status)")
+            return .failure(
+                build.timedOut ? "build timed out" : "build-app.sh exited \(build.status)",
+                commit: build.timedOut ? nil : revParse("HEAD", in: path)
+            )
         }
         appendLog("==== \(Date()) build OK")
         return .success(fromCommit: before.isEmpty ? "unknown" : before)

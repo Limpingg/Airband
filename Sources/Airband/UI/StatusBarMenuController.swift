@@ -760,7 +760,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         case .installing: return "Installing in the background…"
         case .readyToInstall: return "Update ready, restarting when you're away"
         case .upToDate: return L10n.text("Airband is up to date")
-        case .failed: return L10n.text("Last check failed")
+        case .failed(let message): return message.hasPrefix("Build failed") ? message : L10n.text("Last check failed")
         default: return nil
         }
     }
@@ -823,7 +823,10 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         case .available(let version), .readyToInstall(let version):
             alert.alertStyle = .informational
             alert.messageText = L10n.text("Update Available")
-            alert.informativeText = L10n.format("Airband %@ is available.", Self.displayVersion(version))
+            // "3 new changes" and "newer source" aren't version numbers, so they get their own sentence.
+            alert.informativeText = version.contains(" ")
+                ? "Airband has \(version) to install."
+                : L10n.format("Airband %@ is available.", Self.displayVersion(version))
             alert.addButton(withTitle: L10n.text("Install & Restart"))
             alert.addButton(withTitle: L10n.text("Later"))
             if alert.runModal() == .alertFirstButtonReturn {

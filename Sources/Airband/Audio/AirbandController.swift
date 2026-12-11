@@ -653,7 +653,9 @@ final class AirbandController {
     var isSafeToRestartForUpdate: Bool {
         guard isEnabled, activeBtfoDeviceID != 0 else { return true }
         let playing = selectedHeadset?.isOutputRunning ?? false
-        return !playing && currentUserIdleSeconds() >= 300
+        guard !playing, currentUserIdleSeconds() >= 300 else { return false }
+        // Hands off the keyboard doesn't mean idle: a recording or dictation may be using the mic.
+        return !hardware.isExternalMicActive(excludingPID: getpid())
     }
 
     func shutdownForTermination() {
@@ -1383,10 +1385,10 @@ final class AirbandController {
         )
     }
 
-    /// Poll every 15 s normally, and every 3 s while idle paused so High Stereo
-    /// comes back within a few seconds of you returning instead of up to 20.
+    /// Poll every 15 s normally, and every 3 s while paused for keyboard/mouse inactivity so
+    /// High Stereo comes back within a few seconds of you returning instead of up to 20.
     private func startIdleTimer() {
-        let interval: TimeInterval = isIdlePaused ? 3.0 : 15.0
+        let interval: TimeInterval = (isIdlePaused && idlePauseMode == .userActivity) ? 3.0 : 15.0
         if let current = idleTimer, current.isValid, current.timeInterval == interval { return }
         idleTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in

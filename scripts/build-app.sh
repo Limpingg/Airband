@@ -96,6 +96,10 @@ fi
 # Release downloads (RELEASE_BUILD=1) have no source folder on the user's Mac, so they skip it.
 if [[ "${RELEASE_BUILD:-0}" != "1" ]]; then
     plutil -replace AirbandSourcePath -string "$(pwd)" "$PLIST"
+    # And which commit, so the updater can tell when this folder is ahead of the running app.
+    if source_commit="$(git rev-parse HEAD 2>/dev/null)"; then
+        plutil -replace AirbandSourceCommit -string "$source_commit" "$PLIST"
+    fi
 fi
 echo "==> Stamped version $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST"))"
 
