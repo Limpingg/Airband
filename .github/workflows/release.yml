@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag like v1.3.2 builds Airband on a GitHub Mac, signs it with the maintainer's
+# A new tag like v1.3.2 (pushed, or made by publishing a release on github.com) builds Airband on a GitHub Mac, signs it with the maintainer's
 # certificate (stored in this repo's encrypted secrets) and publishes Airband.dmg and
 # Airband.zip as a GitHub release. Notes come from .github/release-notes/<tag>.md.
 #
@@ -75,6 +75,12 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME}"
           notes=".github/release-notes/${tag}.md"
-          args=(--title "Airband ${tag}" --verify-tag)
-          if [[ -f "$notes" ]]; then args+=(--notes-file "$notes"); else args+=(--generate-notes); fi
-          gh release create "$tag" dist/Airband.dmg dist/Airband.zip "${args[@]}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # The release was drafted on github.com. Attach the files and fill in the notes.
+            gh release upload "$tag" dist/Airband.dmg dist/Airband.zip --clobber
+            if [[ -f "$notes" ]]; then gh release edit "$tag" --title "Airband ${tag}" --notes-file "$notes"; fi
+          else
+            args=(--title "Airband ${tag}" --verify-tag)
+            if [[ -f "$notes" ]]; then args+=(--notes-file "$notes"); else args+=(--generate-notes); fi
+            gh release create "$tag" dist/Airband.dmg dist/Airband.zip "${args[@]}"
+          fi
