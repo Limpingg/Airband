@@ -139,7 +139,8 @@ The installer also creates one self-signed certificate in its own keychain (`~/L
 ```sh
 ./scripts/build-app.sh               # builds dist/Airband.app without installing
 SANDBOX=1 ./scripts/build-app.sh     # App Sandbox build, macOS blocks all network access (updates stop working)
-./scripts/release.sh v1.2.3          # maintainer: build, sign and publish a release
+./scripts/setup-ci-signing.sh        # maintainer, once: let GitHub build and sign releases
+./scripts/release.sh v1.2.3          # maintainer: build, sign and publish a release by hand
 swift test                           # needs the full Xcode app for XCTest
 ```
 
