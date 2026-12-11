@@ -43,7 +43,13 @@ rm -rf /Applications/Airband.app
 ditto dist/Airband.app /Applications/Airband.app
 
 say "Opening Airband"
-open /Applications/Airband.app
+# Right after a quit, macOS sometimes refuses the launch (error -600). Retry for a few seconds.
+opened=0
+for _ in 1 2 3 4 5 6; do
+    if open /Applications/Airband.app 2>/dev/null; then opened=1; break; fi
+    sleep 1
+done
+[[ "$opened" == "1" ]] || fail "Airband is installed, but macOS wouldn't open it yet. Open it from your Applications folder."
 
 cat <<'EOF'
 

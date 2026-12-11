@@ -300,7 +300,8 @@ final class Updater {
                 echo "$(date) swap failed; restored previous build"
             fi
         fi
-        open "$installed"
+        # Right after a quit, macOS sometimes refuses the launch (error -600). Retry for a few seconds.
+        for _ in 1 2 3 4 5 6; do open "$installed" && break; sleep 1; done
         """
         let scriptURL = FileManager.default.temporaryDirectory.appendingPathComponent("airband-swap.sh")
         do {
