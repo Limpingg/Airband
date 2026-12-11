@@ -65,6 +65,7 @@ while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"; line="${line%\"}"; line="${line#\"}"
     [[ -n "$line" && "$line" != "$KEYCHAIN" ]] && existing+=("$line")
 done < <(security list-keychains -d user)
-security list-keychains -d user -s "${existing[@]}" "$KEYCHAIN"
+# The ${x[@]+...} form keeps macOS's old bash 3.2 from failing on an empty list.
+security list-keychains -d user -s ${existing[@]+"${existing[@]}"} "$KEYCHAIN"
 
 echo "Done: \"${IDENTITY}\" in ${KEYCHAIN}"
