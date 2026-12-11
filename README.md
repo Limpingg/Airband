@@ -34,6 +34,7 @@ Newer AirPods support a better mode Apple calls **Stereo HFP**. It carries 48 kH
 * **One network connection, to this repo only.** Airband runs `git fetch` in the folder you built it from, to see if this GitHub repo has new changes. Nothing else goes online: no analytics, no tracking, no downloads from anywhere else. Turn off **Options > Check for Updates Automatically**, and Airband makes no connections unless you click **Check for Updates…**
 * **No recording.** The microphone permission exists only for Instant Mic. Turn Instant Mic off and Airband stops using the mic.
 * **No Bluetooth permission.** It identifies blocking accessories from macOS's device registry, not by scanning Bluetooth.
+* **A signing certificate that never leaves your Mac.** The installer creates one self-signed certificate in its own keychain (`~/Library/Keychains/airband-signing.keychain-db`) and signs each build with it. That keeps macOS from asking for microphone access again after every update. Remove it with `security delete-keychain ~/Library/Keychains/airband-signing.keychain-db`.
 * **Nothing saved except your settings.** Settings live in macOS preferences. The event log lives in memory and disappears when you quit.
 
 ## Install
@@ -138,6 +139,7 @@ git pull
 1. Click the menu bar icon and choose **Quit Airband**.
 2. Drag **Airband** from Applications to the Trash.
 3. Optional, to clear its settings: `defaults delete com.nicolasaustin.airband-local`
+4. Optional, to remove the signing certificate: `security delete-keychain ~/Library/Keychains/airband-signing.keychain-db`
 
 ## How this version differs from the original
 

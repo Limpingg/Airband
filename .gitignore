@@ -4,3 +4,4 @@ dist/
 *.xcuserstate
 xcuserdata/
 .DS_Store
+*.whl

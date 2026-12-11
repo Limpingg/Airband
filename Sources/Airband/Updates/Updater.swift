@@ -96,8 +96,8 @@ final class Updater {
     private static let checkInterval: TimeInterval = 6 * 60 * 60
     private static let launchDelay: TimeInterval = 60
     private static let restartPollInterval: TimeInterval = 60
-    private static let gitTimeout: TimeInterval = 60
-    private static let buildTimeout: TimeInterval = 15 * 60
+    private nonisolated static let gitTimeout: TimeInterval = 60
+    private nonisolated static let buildTimeout: TimeInterval = 15 * 60
 
     private let defaults: UserDefaults
     private let sourcePath: String?

@@ -24,6 +24,10 @@ if (( ${sdk%%.*} < 26 )); then
     fail "Your Command Line Tools are too old (macOS SDK ${sdk}). Open System Settings > General > Software Update and install the latest Command Line Tools, then run ./scripts/install.sh again."
 fi
 
+# A fixed local signature keeps macOS from asking for the microphone again after every update.
+say "Checking the signing certificate"
+./scripts/setup-signing.sh || echo "note: couldn't set up the signing certificate. Airband still works, but macOS will ask for microphone access after each update."
+
 # Build first. If it fails, the copy you're running stays up and untouched.
 say "Building (this takes about a minute)"
 ./scripts/build-app.sh

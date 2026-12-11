@@ -9,7 +9,9 @@
 #   DEVELOPER_DIR   Xcode to build with (default: Xcode if installed, else the Command Line Tools)
 #   VERSION         CFBundleShortVersionString (default: derived from git tags/HEAD)
 #   BUILD_NUMBER    CFBundleVersion (default: git rev-list --count HEAD)
-#   SIGN_IDENTITY   codesign identity; "-" for ad hoc (default).
+#   SIGN_IDENTITY   codesign identity; "-" for ad hoc. Default: the local certificate from
+#                   scripts/setup-signing.sh when it exists (keeps macOS permissions across
+#                   updates), otherwise ad hoc. Release builds are always ad hoc.
 #   RELEASE_BUILD=1 build for a downloadable release: no source folder recorded,
 #                   so the in-app updater stays off.
 #   SANDBOX=1       sign with App Sandbox, so macOS blocks every network connection.
@@ -44,6 +46,18 @@ SWIFT_BUILD=("$SWIFT" build -c release --arch arm64
     -Xswiftc -sdk -Xswiftc "$SDKROOT"
     -Xlinker -platform_version -Xlinker macos -Xlinker "$MIN_MACOS" -Xlinker "$SDK_VERSION")
 
+# Prefer the certificate from scripts/setup-signing.sh. A stable signature means macOS keeps
+# the microphone permission across rebuilds instead of asking again after every update.
+LOCAL_IDENTITY="Airband Local Signing"
+LOCAL_KEYCHAIN="${HOME}/Library/Keychains/airband-signing.keychain-db"
+LOCAL_KEYCHAIN_PASS="airband-local"
+USE_LOCAL_IDENTITY=0
+if [[ -z "${SIGN_IDENTITY:-}" && "${RELEASE_BUILD:-0}" != "1" && -f "$LOCAL_KEYCHAIN" ]] \
+    && security unlock-keychain -p "$LOCAL_KEYCHAIN_PASS" "$LOCAL_KEYCHAIN" 2>/dev/null \
+    && security find-certificate -c "$LOCAL_IDENTITY" "$LOCAL_KEYCHAIN" >/dev/null 2>&1; then
+    SIGN_IDENTITY="$LOCAL_IDENTITY"
+    USE_LOCAL_IDENTITY=1
+fi
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 echo "==> Building ${APP_NAME} (SDK ${SDK_VERSION}: ${SDKROOT})"
@@ -157,7 +171,16 @@ else
     sign=(codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
 fi
 
-"${sign[@]}" --entitlements "$ENTITLEMENTS" "$APP"
+if [[ "$USE_LOCAL_IDENTITY" == "1" ]]; then
+    # Self-signed and local: no hardened runtime, no Apple timestamp server.
+    if ! codesign --force --sign "$LOCAL_IDENTITY" --keychain "$LOCAL_KEYCHAIN" --timestamp=none \
+            --entitlements "$ENTITLEMENTS" "$APP"; then
+        echo "warning: signing with \"${LOCAL_IDENTITY}\" failed; falling back to ad hoc" >&2
+        codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" "$APP"
+    fi
+else
+    "${sign[@]}" --entitlements "$ENTITLEMENTS" "$APP"
+fi
 
 codesign --verify --deep --strict --verbose=2 "$APP"
 
