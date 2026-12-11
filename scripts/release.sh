@@ -27,6 +27,11 @@ git rev-parse -q --verify "refs/tags/${tag}" >/dev/null && fail "tag ${tag} alre
 notes=".github/release-notes/${tag}.md"
 [[ -f "$notes" ]] || fail "missing release notes at ${notes}"
 
+# Releases must carry your signing certificate. Downloaded copies only accept updates signed
+# with the same one, and it keeps macOS from asking for the microphone again after each update.
+say "Checking the signing certificate"
+./scripts/setup-signing.sh
+
 say "Building the release app"
 # Tag locally first so the app's version reads ${tag#v}, not a dev build number.
 # If anything fails before the tag is pushed, the local tag is removed again.
@@ -34,6 +39,8 @@ git tag "$tag"
 tag_pushed=0
 trap '[[ "$tag_pushed" == "1" ]] || git tag -d "$tag" >/dev/null 2>&1 || true' EXIT
 RELEASE_BUILD=1 ./scripts/build-app.sh
+codesign -d -r- dist/Airband.app 2>/dev/null | grep -q "certificate" \
+    || fail "the release build isn't signed with your certificate. Run ./scripts/setup-signing.sh and try again."
 
 say "Packaging"
 ./scripts/make-dmg.sh

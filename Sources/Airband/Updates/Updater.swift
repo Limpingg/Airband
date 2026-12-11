@@ -29,7 +29,11 @@ enum UpdateStatus: Equatable {
     var hasUpdate: Bool { version != nil }
 }
 
-/// Updates Airband from the git checkout it was built from. No third party update service.
+/// Updates Airband with no third party update service, in one of two ways:
+///
+/// - **Source installs** (built with `scripts/install.sh`) pull this repo with git and rebuild, as below.
+/// - **Downloaded copies** (the DMG from GitHub Releases) ask GitHub for the latest release, download
+///   `Airband.zip`, and install it only if it is signed with the same certificate as the running copy.
 ///
 /// `build-app.sh` records that folder in Info.plist as `AirbandSourcePath`. A check runs
 /// `git fetch` there and counts commits the local branch is missing.
@@ -103,6 +107,13 @@ final class Updater {
     private let sourcePath: String?
     /// The commit this running app was built from (`AirbandSourceCommit` in Info.plist).
     private var builtCommit: String?
+    /// "owner/repo" for downloaded copies (`AirbandReleaseRepo` in Info.plist). Nil for source installs.
+    private var releaseRepo: String?
+    private var currentVersion = "0"
+    /// Where the latest release's Airband.zip lives, from the last check.
+    private var pendingDownloadURL: String?
+    /// The freshly built or downloaded app waiting to be swapped in.
+    private var stagedAppPath: String?
     private var timer: Timer?
     private var restartTimer: Timer?
     private var launchCheck: Task<Void, Never>?
@@ -131,7 +142,7 @@ final class Updater {
         let path = bundle.object(forInfoDictionaryKey: "AirbandSourcePath") as? String
         guard let path, !path.isEmpty else {
             sourcePath = nil
-            unavailableReason = "Downloaded build: get new versions from GitHub Releases"
+            configureReleaseMode(bundle: bundle)
             return
         }
         guard FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(".git")) else {
@@ -151,6 +162,37 @@ final class Updater {
             EventLog.shared.log("Updates: restarted into new build (\(previous) -> \(now))")
         }
 
+        startSchedule()
+    }
+
+    /// Downloaded copies have no source folder. They update from this repo's GitHub Releases.
+    private func configureReleaseMode(bundle: Bundle) {
+        guard let repo = bundle.object(forInfoDictionaryKey: "AirbandReleaseRepo") as? String, !repo.isEmpty else {
+            unavailableReason = "Unavailable in this build"
+            return
+        }
+        let bundlePath = bundle.bundlePath
+        // Opened straight from the disk image or the Downloads folder, macOS runs a read-only copy.
+        guard !bundlePath.contains("/AppTranslocation/"), !bundlePath.hasPrefix("/Volumes/") else {
+            unavailableReason = "Move Airband to Applications to get updates"
+            return
+        }
+        guard FileManager.default.isWritableFile(atPath: (bundlePath as NSString).deletingLastPathComponent) else {
+            unavailableReason = "Airband can't update itself in this folder"
+            return
+        }
+        releaseRepo = repo
+        currentVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        isRunning = true
+
+        if let previous = defaults.string(forKey: Keys.installedFromCommit) {
+            defaults.removeObject(forKey: Keys.installedFromCommit)
+            EventLog.shared.log("Updates: restarted into new version (\(previous) -> \(currentVersion))")
+        }
+        startSchedule()
+    }
+
+    private func startSchedule() {
         scheduleTimer()
         if checksAutomatically {
             launchCheck = Task { [weak self] in
@@ -170,34 +212,49 @@ final class Updater {
     // MARK: - Public
 
     func checkForUpdates() {
-        guard canCheckForUpdates, let path = sourcePath else { return }
+        guard canCheckForUpdates else { return }
+
+        if let repo = releaseRepo {
+            status = .checking
+            EventLog.shared.log("Updates: checking GitHub Releases for \(repo)")
+            let version = currentVersion
+            Task.detached(priority: .utility) {
+                let result = Self.runReleaseCheck(repo: repo, currentVersion: version)
+                await MainActor.run { [weak self] in self?.handleCheck(result) }
+            }
+            return
+        }
+
+        guard let path = sourcePath else { return }
         status = .checking
         EventLog.shared.log("Updates: checking \(path)")
 
         let built = builtCommit
         Task.detached(priority: .utility) {
             let result = Self.runCheck(sourcePath: path, builtCommit: built)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.status = result.status
-                switch result.status {
-                case .available(let version):
-                    EventLog.shared.log("Updates: \(version) available")
-                    guard self.installsAutomatically else { break }
-                    if let target = result.target, target == self.defaults.string(forKey: Keys.failedCommit) {
-                        // Don't rebuild the same broken commit every 6 hours. A click on the update row retries.
-                        EventLog.shared.log("Updates: this version already failed to build; waiting for a newer one")
-                    } else {
-                        self.startInstall()
-                    }
-                case .upToDate:
-                    EventLog.shared.log("Updates: up to date")
-                case .failed(let why):
-                    EventLog.shared.log("Updates: check failed (\(why))")
-                default:
-                    break
-                }
+            await MainActor.run { [weak self] in self?.handleCheck(result) }
+        }
+    }
+
+    private func handleCheck(_ result: CheckResult) {
+        pendingDownloadURL = result.downloadURL
+        status = result.status
+        switch result.status {
+        case .available(let version):
+            EventLog.shared.log("Updates: \(version) available")
+            guard installsAutomatically else { break }
+            if let target = result.target, target == defaults.string(forKey: Keys.failedCommit) {
+                // Don't retry the same broken version every 6 hours. A click on the update row retries.
+                EventLog.shared.log("Updates: this version already failed to install; waiting for a newer one")
+            } else {
+                startInstall()
             }
+        case .upToDate:
+            EventLog.shared.log("Updates: up to date")
+        case .failed(let why):
+            EventLog.shared.log("Updates: check failed (\(why))")
+        default:
+            break
         }
     }
 
@@ -219,34 +276,50 @@ final class Updater {
     // MARK: - Private
 
     private func startInstall() {
-        guard let path = sourcePath else { return }
         let version = status.version ?? "update"
         if case .installing = status { return }
+
+        if releaseRepo != nil {
+            guard let url = pendingDownloadURL else { return }
+            status = .installing(version: version)
+            EventLog.shared.log("Updates: downloading \(version) in the background (log: ~/Library/Logs/Airband/update.log)")
+            let installed = Bundle.main.bundlePath
+            let from = currentVersion
+            Task.detached(priority: .utility) {
+                let result = Self.runReleaseDownload(url: url, tag: version, installedPath: installed, fromVersion: from)
+                await MainActor.run { [weak self] in self?.handleInstall(result, version: version) }
+            }
+            return
+        }
+
+        guard let path = sourcePath else { return }
         status = .installing(version: version)
         EventLog.shared.log("Updates: pulling and building in the background (log: ~/Library/Logs/Airband/update.log)")
 
         Task.detached(priority: .utility) {
             let result = Self.runBuild(sourcePath: path)
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                switch result {
-                case .success(let fromCommit):
-                    EventLog.shared.log("Updates: new build ready; restarting when it won't interrupt you")
-                    self.defaults.removeObject(forKey: Keys.failedCommit)
-                    self.defaults.set(fromCommit, forKey: Keys.installedFromCommit)
-                    self.status = .readyToInstall(version: version)
-                    if self.restartWhenBuilt || self.isSafeToRestart() {
-                        self.restart()
-                    } else {
-                        self.scheduleRestartPolling()
-                    }
-                case .failure(let why, let commit):
-                    self.restartWhenBuilt = false
-                    if let commit { self.defaults.set(commit, forKey: Keys.failedCommit) }
-                    EventLog.shared.log("Updates: build failed, nothing replaced (\(why)). See ~/Library/Logs/Airband/update.log")
-                    self.status = .failed(message: "Build failed. See ~/Library/Logs/Airband/update.log")
-                }
+            await MainActor.run { [weak self] in self?.handleInstall(result, version: version) }
+        }
+    }
+
+    private func handleInstall(_ result: BuildResult, version: String) {
+        switch result {
+        case .success(let fromCommit, let appPath):
+            EventLog.shared.log("Updates: new version ready; restarting when it won't interrupt you")
+            defaults.removeObject(forKey: Keys.failedCommit)
+            defaults.set(fromCommit, forKey: Keys.installedFromCommit)
+            stagedAppPath = appPath
+            status = .readyToInstall(version: version)
+            if restartWhenBuilt || isSafeToRestart() {
+                restart()
+            } else {
+                scheduleRestartPolling()
             }
+        case .failure(let why, let commit):
+            restartWhenBuilt = false
+            if let commit { defaults.set(commit, forKey: Keys.failedCommit) }
+            EventLog.shared.log("Updates: update failed, nothing replaced (\(why)). See ~/Library/Logs/Airband/update.log")
+            status = .failed(message: "Update failed. See ~/Library/Logs/Airband/update.log")
         }
     }
 
@@ -276,11 +349,10 @@ final class Updater {
     /// Hands off to a detached helper, then quits. The helper outlives this process,
     /// waits for it to exit, swaps the new bundle in and relaunches it.
     private func restart() {
-        guard let path = sourcePath else { return }
+        guard let built = stagedAppPath else { return }
         restartTimer?.invalidate()
         restartTimer = nil
 
-        let built = (path as NSString).appendingPathComponent("dist/Airband.app")
         let installed = Bundle.main.bundlePath
         let pid = ProcessInfo.processInfo.processIdentifier
 
@@ -337,8 +409,10 @@ final class Updater {
 
     private struct CheckResult: Sendable {
         let status: UpdateStatus
-        /// The commit an install would build. Used to avoid rebuilding one that already failed.
+        /// The commit or release tag an install would use. Used to avoid retrying one that already failed.
         var target: String?
+        /// Downloaded copies only: where the release's Airband.zip is.
+        var downloadURL: String?
     }
 
     private nonisolated static func revParse(_ ref: String, in path: String) -> String? {
@@ -379,7 +453,7 @@ final class Updater {
     }
 
     private enum BuildResult: Sendable {
-        case success(fromCommit: String)
+        case success(fromCommit: String, appPath: String)
         /// `commit` is the commit that failed to build, nil when the pull itself failed.
         case failure(String, commit: String?)
     }
@@ -404,7 +478,117 @@ final class Updater {
             )
         }
         appendLog("==== \(Date()) build OK")
-        return .success(fromCommit: before.isEmpty ? "unknown" : before)
+        return .success(
+            fromCommit: before.isEmpty ? "unknown" : before,
+            appPath: (path as NSString).appendingPathComponent("dist/Airband.app")
+        )
+    }
+
+    // MARK: - Downloaded copies (GitHub Releases)
+
+    /// "v1.10.0" is newer than "1.9.2". Anything after a "-" or "+" (dev build suffixes) is ignored.
+    nonisolated static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
+        func parts(_ v: String) -> [Int] {
+            var core = v.hasPrefix("v") ? String(v.dropFirst()) : v
+            if let cut = core.firstIndex(where: { $0 == "-" || $0 == "+" }) { core = String(core[..<cut]) }
+            return core.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let a = parts(candidate), b = parts(current)
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+
+    private nonisolated static func runReleaseCheck(repo: String, currentVersion: String) -> CheckResult {
+        let api = "https://api.github.com/repos/\(repo)/releases/latest"
+        let r = run(
+            "/usr/bin/curl",
+            ["-fsSL", "--max-time", "30", "-H", "Accept: application/vnd.github+json", api],
+            in: NSTemporaryDirectory(), timeout: 45
+        )
+        guard r.status == 0,
+              let json = try? JSONSerialization.jsonObject(with: Data(r.output.utf8)) as? [String: Any],
+              let tag = json["tag_name"] as? String
+        else {
+            return CheckResult(status: .failed(message: r.timedOut ? "timed out" : "couldn't reach GitHub Releases"))
+        }
+        guard isVersion(tag, newerThan: currentVersion) else { return CheckResult(status: .upToDate) }
+
+        let assets = json["assets"] as? [[String: Any]] ?? []
+        guard let zip = assets.first(where: { ($0["name"] as? String) == "Airband.zip" }),
+              let url = zip["browser_download_url"] as? String
+        else {
+            return CheckResult(status: .failed(message: "release \(tag) has no Airband.zip"))
+        }
+        return CheckResult(status: .available(version: tag), target: tag, downloadURL: url)
+    }
+
+    /// Downloads and unpacks the release, then refuses it unless it carries the same signature
+    /// as the copy that's running. A release that anyone else built can't pass that check.
+    private nonisolated static func runReleaseDownload(
+        url: String,
+        tag: String,
+        installedPath: String,
+        fromVersion: String
+    ) -> BuildResult {
+        appendLog("==== \(Date()) downloading \(tag) from \(url)")
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("airband-release-\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        } catch {
+            return .failure("couldn't create a temporary folder", commit: nil)
+        }
+        let zip = work.appendingPathComponent("Airband.zip").path
+        let unpacked = work.appendingPathComponent("unpacked").path
+        let app = (unpacked as NSString).appendingPathComponent("Airband.app")
+
+        let download = run(
+            "/usr/bin/curl", ["-fsSL", "--max-time", "300", "-o", zip, url],
+            in: work.path, timeout: 330
+        )
+        appendLog("$ curl \(url)\n" + download.output)
+        guard download.status == 0 else {
+            try? fm.removeItem(at: work)
+            return .failure(download.timedOut ? "download timed out" : "download failed", commit: nil)
+        }
+
+        let unzip = run("/usr/bin/ditto", ["-x", "-k", zip, unpacked], in: work.path, timeout: 120)
+        appendLog("$ ditto -x -k Airband.zip\n" + unzip.output)
+        guard unzip.status == 0, fm.fileExists(atPath: app) else {
+            try? fm.removeItem(at: work)
+            return .failure("the download didn't contain Airband.app", commit: tag)
+        }
+
+        // The running copy's "designated requirement" names its bundle ID and signing certificate.
+        let current = run("/usr/bin/codesign", ["-d", "-r-", installedPath], in: work.path, timeout: 30)
+        let marker = "designated => "
+        let requirement = current.output
+            .split(whereSeparator: \.isNewline)
+            .compactMap { line -> String? in
+                guard let range = line.range(of: marker) else { return nil }
+                return String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+            .first
+        guard let requirement, !requirement.isEmpty, !requirement.contains("cdhash") else {
+            appendLog("this copy has no certificate signature to compare against:\n" + current.output)
+            try? fm.removeItem(at: work)
+            return .failure("this copy can't verify updates; download the latest from GitHub once", commit: tag)
+        }
+        let verify = run(
+            "/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=\(requirement)", app],
+            in: work.path, timeout: 60
+        )
+        appendLog("$ codesign --verify -R='\(requirement)'\n" + verify.output)
+        guard verify.status == 0 else {
+            try? fm.removeItem(at: work)
+            return .failure("the download's signature doesn't match this copy of Airband", commit: tag)
+        }
+
+        appendLog("==== \(Date()) \(tag) verified")
+        return .success(fromCommit: fromVersion, appPath: app)
     }
 
     private struct ProcessResult: Sendable {

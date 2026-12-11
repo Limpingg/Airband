@@ -11,9 +11,10 @@
 #   BUILD_NUMBER    CFBundleVersion (default: git rev-list --count HEAD)
 #   SIGN_IDENTITY   codesign identity; "-" for ad hoc. Default: the local certificate from
 #                   scripts/setup-signing.sh when it exists (keeps macOS permissions across
-#                   updates), otherwise ad hoc. Release builds are always ad hoc.
-#   RELEASE_BUILD=1 build for a downloadable release: no source folder recorded,
-#                   so the in-app updater stays off.
+#                   updates), otherwise ad hoc.
+#   RELEASE_BUILD=1 build for a downloadable release: no source folder recorded. The app
+#                   updates itself from RELEASE_REPO's GitHub Releases instead.
+#   RELEASE_REPO    owner/repo for those releases (default: Limpingg/Airband).
 #   SANDBOX=1       sign with App Sandbox, so macOS blocks every network connection.
 #                   The in-app updater can't run git in the sandbox, so updates stop working.
 set -euo pipefail
@@ -52,7 +53,7 @@ LOCAL_IDENTITY="Airband Local Signing"
 LOCAL_KEYCHAIN="${HOME}/Library/Keychains/airband-signing.keychain-db"
 LOCAL_KEYCHAIN_PASS="airband-local"
 USE_LOCAL_IDENTITY=0
-if [[ -z "${SIGN_IDENTITY:-}" && "${RELEASE_BUILD:-0}" != "1" && -f "$LOCAL_KEYCHAIN" ]] \
+if [[ -z "${SIGN_IDENTITY:-}" && -f "$LOCAL_KEYCHAIN" ]] \
     && security unlock-keychain -p "$LOCAL_KEYCHAIN_PASS" "$LOCAL_KEYCHAIN" 2>/dev/null \
     && security find-certificate -c "$LOCAL_IDENTITY" "$LOCAL_KEYCHAIN" >/dev/null 2>&1; then
     SIGN_IDENTITY="$LOCAL_IDENTITY"
@@ -107,8 +108,11 @@ fi
 [[ -n "${VERSION:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
 [[ -n "${BUILD_NUMBER:-}" ]] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$PLIST"
 # Record where this build came from so the in-app updater can git pull and rebuild here.
-# Release downloads (RELEASE_BUILD=1) have no source folder on the user's Mac, so they skip it.
-if [[ "${RELEASE_BUILD:-0}" != "1" ]]; then
+# Release downloads (RELEASE_BUILD=1) have no source folder on the user's Mac. They record
+# which GitHub repo to get new releases from instead.
+if [[ "${RELEASE_BUILD:-0}" == "1" ]]; then
+    plutil -replace AirbandReleaseRepo -string "${RELEASE_REPO:-Limpingg/Airband}" "$PLIST"
+else
     plutil -replace AirbandSourcePath -string "$(pwd)" "$PLIST"
     # And which commit, so the updater can tell when this folder is ahead of the running app.
     if source_commit="$(git rev-parse HEAD 2>/dev/null)"; then

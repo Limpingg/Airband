@@ -760,7 +760,7 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         case .installing: return "Installing in the background…"
         case .readyToInstall: return "Update ready, restarting when you're away"
         case .upToDate: return L10n.text("Airband is up to date")
-        case .failed(let message): return message.hasPrefix("Build failed") ? message : L10n.text("Last check failed")
+        case .failed(let message): return message.hasPrefix("Update failed") ? message : L10n.text("Last check failed")
         default: return nil
         }
     }
