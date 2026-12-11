@@ -1,0 +1,80 @@
+name: Release
+
+# Pushing a tag like v1.3.2 builds Airband on a GitHub Mac, signs it with the maintainer's
+# certificate (stored in this repo's encrypted secrets) and publishes Airband.dmg and
+# Airband.zip as a GitHub release. Notes come from .github/release-notes/<tag>.md.
+#
+# One-time setup on the maintainer's Mac: ./scripts/setup-ci-signing.sh
+# GitHub only offers Mac build machines to public repos on the free plan.
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # version numbers come from git tags
+
+      - name: Pick the newest Xcode (needs the macOS 26+ SDK)
+        run: |
+          xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)"
+          [[ -n "$xcode" ]] || xcode="/Applications/Xcode.app"
+          echo "DEVELOPER_DIR=${xcode}/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Using $xcode"
+
+      - name: Install the signing certificate
+        env:
+          SIGNING_P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
+          SIGNING_P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
+        run: |
+          if [[ -z "$SIGNING_P12_BASE64" ]]; then
+            echo "::error::No signing certificate in this repo's secrets. Run ./scripts/setup-ci-signing.sh on the maintainer's Mac."
+            exit 1
+          fi
+          # Same keychain path and password scripts/build-app.sh looks for.
+          KEYCHAIN="$HOME/Library/Keychains/airband-signing.keychain-db"
+          KEYCHAIN_PASS="airband-local"
+          P12="$RUNNER_TEMP/identity.p12"
+          echo "$SIGNING_P12_BASE64" | base64 --decode > "$P12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$P12" -k "$KEYCHAIN" -P "$SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$P12"
+
+      - name: Test
+        # Reported, but a test failure doesn't block the release.
+        continue-on-error: true
+        run: swift test
+
+      - name: Build
+        run: |
+          RELEASE_BUILD=1 ./scripts/build-app.sh
+          codesign -d -r- dist/Airband.app 2>/dev/null | grep -q "certificate" \
+            || { echo "::error::The build isn't signed with the certificate."; exit 1; }
+
+      - name: Package
+        run: |
+          ./scripts/make-dmg.sh
+          ditto -c -k --keepParent dist/Airband.app dist/Airband.zip
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          notes=".github/release-notes/${tag}.md"
+          args=(--title "Airband ${tag}" --verify-tag)
+          if [[ -f "$notes" ]]; then args+=(--notes-file "$notes"); else args+=(--generate-notes); fi
+          gh release create "$tag" dist/Airband.dmg dist/Airband.zip "${args[@]}"
