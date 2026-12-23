@@ -4,7 +4,12 @@ import XCTest
 
 final class LocalizationTests: XCTestCase {
     private func languageBundle(_ language: String) throws -> Bundle {
-        let url = try XCTUnwrap(L10n.bundle.url(forResource: language, withExtension: "lproj"))
+        // SwiftPM lowercases some folder names in the test bundle ("zh-Hans.lproj" becomes
+        // "zh-hans.lproj"). The shipped app copies the folders with their original names.
+        let url = try XCTUnwrap(
+            L10n.bundle.url(forResource: language, withExtension: "lproj")
+                ?? L10n.bundle.url(forResource: language.lowercased(), withExtension: "lproj")
+        )
         return try XCTUnwrap(Bundle(url: url))
     }
 
@@ -25,7 +30,7 @@ final class LocalizationTests: XCTestCase {
     func testDeclaredLocalizationsMatchResources() throws {
         let declared = try XCTUnwrap(infoPlist()["CFBundleLocalizations"] as? [String])
         let shipped = L10n.bundle.localizations.filter { $0 != "Base" }
-        XCTAssertEqual(Set(declared), Set(shipped))
+        XCTAssertEqual(Set(declared.map { $0.lowercased() }), Set(shipped.map { $0.lowercased() }))
     }
 
     func testNativeTurkishAndEnglishResourcesLoad() throws {
