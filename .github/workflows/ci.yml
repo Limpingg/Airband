@@ -1,0 +1,31 @@
+name: CI
+
+# Every push: compile and run the tests on a GitHub Mac. Publishes nothing.
+on:
+  push:
+    branches: ["**"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the newest Xcode (needs the macOS 26+ SDK)
+        run: |
+          xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)"
+          [[ -n "$xcode" ]] || xcode="/Applications/Xcode.app"
+          echo "DEVELOPER_DIR=${xcode}/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Using $xcode"
+
+      - name: Build the app
+        run: SIGN_IDENTITY=- ./scripts/build-app.sh
+
+      - name: Test
+        run: swift test

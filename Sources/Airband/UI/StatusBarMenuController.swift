@@ -565,6 +565,17 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
         clearItem.target = self
         sub.addItem(clearItem)
 
+        sub.addItem(.separator())
+        let lowPower = NSMenuItem(
+            title: "Low Power Mic Hold (Experimental)",
+            action: #selector(toggleLowPowerMicHold),
+            keyEquivalent: ""
+        )
+        lowPower.target = self
+        lowPower.subtitle = "Fewer wakeups while Instant Mic is on"
+        lowPower.state = UserDefaults.standard.bool(forKey: InputKeeper.lowPowerHoldKey) ? .on : .off
+        sub.addItem(lowPower)
+
         return sub
     }
 
@@ -921,6 +932,18 @@ final class StatusBarMenuController: NSObject, NSMenuDelegate {
 
     @objc private func clearLog() {
         controller.clearDiagnosticsLog()
+    }
+
+    /// Flips the setting, then restarts the mic hold so it takes effect right away.
+    @objc private func toggleLowPowerMicHold() {
+        let defaults = UserDefaults.standard
+        let enabled = !defaults.bool(forKey: InputKeeper.lowPowerHoldKey)
+        defaults.set(enabled, forKey: InputKeeper.lowPowerHoldKey)
+        EventLog.shared.log("Low Power Mic Hold \(enabled ? "on" : "off")")
+        if controller.prewarmMic {
+            controller.prewarmMic = false
+            controller.prewarmMic = true
+        }
     }
 
     @objc private func openMicPrivacySettings() {

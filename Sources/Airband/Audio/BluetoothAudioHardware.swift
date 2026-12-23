@@ -748,11 +748,17 @@ extension BluetoothAudioHardwareProviding {
         let devices = allDevices()
         let defaultOut = defaultOutputDeviceID()
 
-        var byUID: [String: AudioDeviceID] = [:]
-        for dev in devices {
-            if let uid = deviceUID(dev) {
-                byUID[uid] = dev
+        // Only the fallback pairing path needs a UID lookup table, so build it on first use
+        // instead of reading every audio device's UID on every scan.
+        var uidTable: [String: AudioDeviceID]?
+        func byUID() -> [String: AudioDeviceID] {
+            if let uidTable { return uidTable }
+            var table: [String: AudioDeviceID] = [:]
+            for dev in devices {
+                if let uid = deviceUID(dev) { table[uid] = dev }
             }
+            uidTable = table
+            return table
         }
 
         var results: [BluetoothHeadsetDevice] = []
@@ -794,7 +800,7 @@ extension BluetoothAudioHardwareProviding {
     fileprivate func findPairedInputDevice(
         outputDeviceID: AudioDeviceID,
         outputUID: String,
-        byUID: [String: AudioDeviceID]
+        byUID: () -> [String: AudioDeviceID]
     ) -> AudioDeviceID? {
         // 1. Check kAudioDevicePropertyRelatedDevices first
         for related in relatedDevices(outputDeviceID) where related != outputDeviceID && related != 0 {
@@ -807,7 +813,7 @@ extension BluetoothAudioHardwareProviding {
         // 2. Fallback: swap ":output" suffix -> ":input" on UID
         if outputUID.hasSuffix(":output") {
             let inputUID = String(outputUID.dropLast(":output".count)) + ":input"
-            if let candidate = byUID[inputUID],
+            if let candidate = byUID()[inputUID],
                streamCount(candidate, scope: kAudioDevicePropertyScopeInput) > 0 {
                 return candidate
             }

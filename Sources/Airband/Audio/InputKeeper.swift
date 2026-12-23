@@ -4,6 +4,9 @@ import Foundation
 /// Keeps an AirPods CoreAudio input device warm for <100ms mic startup by attaching a silent
 /// dummy IOProc with `kAudioDevicePropertyIOProcStreamUsage` zeroed out for every input and output stream.
 final class InputKeeper: @unchecked Sendable {
+    /// Experimental, off by default. Toggled from Options > Diagnostics.
+    static let lowPowerHoldKey = "Airband.experimental.lowPowerMicHold"
+
     private let lock = NSLock()
     private let listenerQueue = DispatchQueue(label: "com.nicolasaustin.airband-local.inputKeeper", qos: .utility)
 
@@ -54,6 +57,10 @@ final class InputKeeper: @unchecked Sendable {
         else {
             _ = AudioDeviceDestroyIOProcID(inputDeviceID, validProcID)
             return false
+        }
+
+        if UserDefaults.standard.bool(forKey: InputKeeper.lowPowerHoldKey) {
+            enlargeIOBuffer(deviceID: inputDeviceID)
         }
 
         let startStatus = AudioDeviceStart(inputDeviceID, validProcID)
@@ -130,6 +137,49 @@ final class InputKeeper: @unchecked Sendable {
 
     deinit {
         stopHolding()
+    }
+
+    /// The no-op IOProc still wakes an audio thread once per IO buffer, around 50 to 100 times a
+    /// second at the default 512 frames. Nothing here reads audio, so ask for the largest buffer
+    /// the device allows, up to about 60 ms, and wake a few times less often. The size is per
+    /// process: other apps keep their own buffer and their own mic latency. Best effort.
+    private func enlargeIOBuffer(deviceID: AudioDeviceID) {
+        var sizeAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSize,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rangeAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSizeRange,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rateAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var current: UInt32 = 0
+        var currentSize = UInt32(MemoryLayout<UInt32>.size)
+        var range = AudioValueRange()
+        var rangeSize = UInt32(MemoryLayout<AudioValueRange>.size)
+        var rate: Float64 = 0
+        var rateSize = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(deviceID, &sizeAddr, 0, nil, &currentSize, &current) == noErr,
+              AudioObjectGetPropertyData(deviceID, &rangeAddr, 0, nil, &rangeSize, &range) == noErr,
+              AudioObjectGetPropertyData(deviceID, &rateAddr, 0, nil, &rateSize, &rate) == noErr,
+              rate > 0, range.mMaximum > 0
+        else { return }
+
+        var wanted = UInt32(min(range.mMaximum, rate * 0.06))
+        guard wanted > current else { return }
+        let status = AudioObjectSetPropertyData(
+            deviceID, &sizeAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &wanted
+        )
+        if status == noErr {
+            EventLog.shared.log("InputKeeper: IO buffer \(current) -> \(wanted) frames on device \(deviceID)")
+        }
     }
 
     private func disableAllStreams(

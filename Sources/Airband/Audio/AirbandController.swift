@@ -353,6 +353,7 @@ final class AirbandController {
     }
 
     private func notifyStateChange() {
+        updateIdleTimer()
         guard (onStateChange != nil || !stateObservers.isEmpty), !pendingStateNotification else { return }
         pendingStateNotification = true
         // DispatchQueue.main fires during .eventTracking too, so live menu rows still update while open.
@@ -424,7 +425,13 @@ final class AirbandController {
 
     private var isScreenLocked = false
     private var isSleeping = false
-    private var isIdlePaused = false
+    private var isIdlePaused = false {
+        didSet { if isIdlePaused != oldValue { updateIdleTimer() } }
+    }
+    /// False in tests, where nothing schedules timers.
+    private var idleTimerEnabled = false
+    /// So a long "keep active while playing" deferral logs once, not every 15 seconds.
+    private var loggedIdleDeferral = false
     private var idlePauseReason = "Idle"
     private var lastExternalMicActivityDate = Date()
     private var pendingMicIdleRelease = false
@@ -547,7 +554,8 @@ final class AirbandController {
 
         if integratesWithSystem {
             installLifecycleObservers()
-            startIdleTimer()
+            idleTimerEnabled = true
+            updateIdleTimer()
         }
 
         // The first scan's results engage automatically if Airband was left on.
@@ -1385,10 +1393,30 @@ final class AirbandController {
         )
     }
 
+    /// The idle check only matters while there's something for it to decide. With Airband off,
+    /// idle pause off, or no AirPods connected, the timer doesn't run and the app has no periodic wakeups.
+    private var needsIdleTimer: Bool {
+        if isIdlePaused { return true }
+        guard isEnabled, idlePauseMode != .off, !headsets.isEmpty else { return false }
+        return !(idlePauseMode == .userActivity && idleTimeout == .never)
+    }
+
+    private func updateIdleTimer() {
+        guard idleTimerEnabled else { return }
+        if needsIdleTimer {
+            startIdleTimer()
+        } else if idleTimer != nil {
+            idleTimer?.invalidate()
+            idleTimer = nil
+        }
+    }
+
     /// Poll every 15 s normally, and every 3 s while paused for keyboard/mouse inactivity so
     /// High Stereo comes back within a few seconds of you returning instead of up to 20.
+    /// The fast rate needs AirPods connected: with none, there's nothing to bring back.
     private func startIdleTimer() {
-        let interval: TimeInterval = (isIdlePaused && idlePauseMode == .userActivity) ? 3.0 : 15.0
+        let fast = isIdlePaused && idlePauseMode == .userActivity && !headsets.isEmpty
+        let interval: TimeInterval = fast ? 3.0 : 15.0
         if let current = idleTimer, current.isValid, current.timeInterval == interval { return }
         idleTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
@@ -1421,8 +1449,7 @@ final class AirbandController {
         userIdleSeconds: TimeInterval? = nil,
         externalMicActive: Bool? = nil
     ) {
-        // Only retune a timer that's already running (never in tests).
-        defer { if idleTimer != nil { startIdleTimer() } }
+        defer { updateIdleTimer() }
         let idleSeconds = userIdleSeconds ?? currentUserIdleSeconds()
         let micActive = externalMicActive ?? lastKnownExternalMicActive
         lastKnownExternalMicActive = micActive
@@ -1453,15 +1480,21 @@ final class AirbandController {
             let limitSeconds = Double(idleTimeout.rawValue * 60)
             let hardCapSeconds = max(limitSeconds, Self.maxPlayingDeferralSeconds)
 
+            if idleSeconds < limitSeconds { loggedIdleDeferral = false }
+
             if idleSeconds >= limitSeconds {
                 guard activeBtfoDeviceID != 0 else { return }
                 if deferReleaseWhilePlaying,
                    idleSeconds < hardCapSeconds,
                    let headset = selectedHeadset,
                    headset.isOutputRunning {
-                    EventLog.shared.log("Idle timeout reached, deferring Stereo HFP release while audio is playing")
+                    if !loggedIdleDeferral {
+                        loggedIdleDeferral = true
+                        EventLog.shared.log("Idle timeout reached, deferring Stereo HFP release while audio is playing")
+                    }
                     return
                 }
+                loggedIdleDeferral = false
                 isIdlePaused = true
                 idlePauseReason = "Idle"
                 let reason = (deferReleaseWhilePlaying && idleSeconds >= hardCapSeconds && selectedHeadset?.isOutputRunning == true)
